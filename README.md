@@ -44,10 +44,10 @@ Every issue carries OWASP-labelled detail, remediation guidance, and highlighted
 
 ## Requirements
 
-- **Burp Suite Professional 2025.6 or later** (the Scanner runs passive checks; Community has no automated
-  scanning). The extension uses the scan check API (`PassiveScanCheck` / `ActiveScanCheck`) that arrived in
-  Montoya API 2025.6, so older Burp versions fail to load it with
-  `NoClassDefFoundError: burp/api/montoya/scanner/scancheck/PassiveScanCheck`.
+- **Burp Suite Professional 2023.10 or later** (the Scanner runs passive checks; Community has no automated
+  scanning). On Burp 2025.6+ the checks register through the current scan check API
+  (`PassiveScanCheck` / `ActiveScanCheck`); on older versions they fall back to the older `ScanCheck` API.
+  The startup banner's `Scanner API:` line shows which one is in use.
 - **JDK 17** or newer to build. The build targets Java 17 bytecode, the same level as the Montoya API jar;
   Burp runs extensions on its own Java 21+ runtime, which loads it.
 
@@ -86,6 +86,14 @@ Then:
 - To exercise the **active** reflected-XSS check, run an **active audit** (right-click a request → *Scan*, or
   *Do active scan*) against an authorized target.
 
+### Troubleshooting loading
+
+- **`Extension class is not a recognized type`**: Burp found no usable extension class in the jar you
+  selected. Make sure you picked `owasp-top10-helper.jar` (not `gradle/wrapper/gradle-wrapper.jar`) and
+  that it is the current build. Versions of this jar from before the scanner API fallback were rejected
+  with this message by Burp versions older than 2025.6.
+- If loading still fails, the **Errors** tab of the extension shows the full stack trace.
+
 ## Using the dashboard
 
 The **OWASP Top 10** tab lists findings live, with a summary of counts per OWASP category. Site-wide findings
@@ -107,7 +115,10 @@ src/main/java/com/owasphelper/
 │   ├── Checks.java                 # registry of all checks
 │   ├── CheckContext.java           # parsed request/response shared across checks
 │   ├── FindingListener.java        # bridge to the UI
-│   ├── OwaspPassiveScanCheck.java  # Montoya PassiveScanCheck; runs checks -> AuditIssues
+│   ├── OwaspPassiveScanCheck.java  # runs every check -> AuditIssues
+│   ├── ScanCheckRegistration.java  # picks the scanner API the running Burp has
+│   ├── ModernScanChecks.java       # Burp 2025.6+ PassiveScanCheck / ActiveScanCheck adapters
+│   ├── LegacyScanChecks.java       # older ScanCheck adapter for Burp before 2025.6
 │   └── checks/                     # one class per check
 ├── ui/
 │   └── DashboardTab.java           # Swing suite tab

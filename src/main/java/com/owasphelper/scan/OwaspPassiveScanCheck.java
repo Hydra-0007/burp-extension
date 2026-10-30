@@ -5,7 +5,6 @@ import burp.api.montoya.logging.Logging;
 import burp.api.montoya.scanner.AuditResult;
 import burp.api.montoya.scanner.ConsolidationAction;
 import burp.api.montoya.scanner.audit.issues.AuditIssue;
-import burp.api.montoya.scanner.scancheck.PassiveScanCheck;
 import com.owasphelper.model.OwaspFinding;
 
 import java.util.ArrayList;
@@ -15,11 +14,14 @@ import static burp.api.montoya.scanner.AuditResult.auditResult;
 import static burp.api.montoya.scanner.audit.issues.AuditIssue.auditIssue;
 
 /**
- * Burp passive scan check that runs every registered {@link Check} against each
+ * Passive scan check that runs every registered {@link Check} against each
  * scanned request/response and converts findings into Burp audit issues. Each
  * finding is also forwarded to the dashboard via a {@link FindingListener}.
+ *
+ * <p>It deliberately implements no Burp scanner interface: {@link ScanCheckRegistration}
+ * adapts it to whichever scanner API the running Burp version has.</p>
  */
-public final class OwaspPassiveScanCheck implements PassiveScanCheck {
+public final class OwaspPassiveScanCheck {
 
     private final List<Check> checks;
     private final FindingListener listener;
@@ -31,12 +33,10 @@ public final class OwaspPassiveScanCheck implements PassiveScanCheck {
         this.logging = logging;
     }
 
-    @Override
     public String checkName() {
         return "OWASP Top 10 Helper";
     }
 
-    @Override
     public AuditResult doCheck(HttpRequestResponse httpRequestResponse) {
         List<AuditIssue> issues = new ArrayList<>();
 
@@ -100,7 +100,6 @@ public final class OwaspPassiveScanCheck implements PassiveScanCheck {
         return auditResult(issues);
     }
 
-    @Override
     public ConsolidationAction consolidateIssues(AuditIssue existingIssue, AuditIssue newIssue) {
         return existingIssue.name().equals(newIssue.name())
                 ? ConsolidationAction.KEEP_EXISTING
