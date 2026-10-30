@@ -16,8 +16,10 @@ import java.util.Locale;
 /** A06: flags response headers that disclose software names and versions. */
 public final class InformationDisclosureCheck implements Check {
 
+    // X-Runtime is deliberately absent: Rails/Rack put the request duration there (e.g. "0.012345"),
+    // not a version, so the digit test below would report a timing value as a version leak.
     private static final String[] VERSION_HEADERS = {
-            "Server", "X-Powered-By", "X-AspNet-Version", "X-AspNetMvc-Version", "X-Generator", "X-Runtime"
+            "Server", "X-Powered-By", "X-AspNet-Version", "X-AspNetMvc-Version", "X-Generator"
     };
 
     @Override

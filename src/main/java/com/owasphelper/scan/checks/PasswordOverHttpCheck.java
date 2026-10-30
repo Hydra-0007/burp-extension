@@ -1,15 +1,16 @@
 package com.owasphelper.scan.checks;
 
+import burp.api.montoya.core.Marker;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
 import com.owasphelper.model.OwaspCategory;
 import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.scan.Check;
 import com.owasphelper.scan.CheckContext;
-import com.owasphelper.util.Http;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** A02: flags password input fields served over cleartext HTTP. */
@@ -38,11 +39,21 @@ public final class PasswordOverHttpCheck implements Check {
                             + "entered here can be intercepted in transit (OWASP A02).</p>")
                     .remediation("<p>Serve all pages that collect credentials exclusively over HTTPS, redirect HTTP to "
                             + "HTTPS, and enable HSTS.</p>")
-                    .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, "type=\"password\"", 5))
+                    .responseMarkers(passwordInputMarkers(ctx.responseString))
                     .endpointSpecific()
                     .build());
         }
 
         return findings;
+    }
+
+    /** Highlights what the detection regex matched, so unquoted and single-quoted types are marked too. */
+    private static List<Marker> passwordInputMarkers(String response) {
+        List<Marker> markers = new ArrayList<>();
+        Matcher m = PASSWORD_INPUT.matcher(response);
+        while (markers.size() < 5 && m.find()) {
+            markers.add(Marker.marker(m.start(), m.end()));
+        }
+        return markers;
     }
 }

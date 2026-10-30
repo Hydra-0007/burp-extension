@@ -52,7 +52,8 @@ public final class CookieSecurityCheck implements Check {
                 }
             }
 
-            boolean sessionish = looksLikeSession(cookieName);
+            boolean csrfToken = isCsrfTokenCookie(cookieName);
+            boolean sessionish = !csrfToken && looksLikeSession(cookieName);
             List<Marker> markers = Http.markersForIgnoreCase(ctx.responseString, cookieName + "=", 3);
             String safeName = Html.escape(cookieName);
 
@@ -68,7 +69,10 @@ public final class CookieSecurityCheck implements Check {
                         .build());
             }
 
-            if (!httpOnly) {
+            // CSRF token cookies (XSRF-TOKEN in Angular, Laravel and Spring; csrftoken in Django) must be
+            // readable by page script, and HttpOnly would add nothing: script that could read the token
+            // could already send forged requests itself.
+            if (!httpOnly && !csrfToken) {
                 findings.add(OwaspFinding.of(OwaspCategory.A05, "Cookie without HttpOnly flag: " + cookieName)
                         .severity(sessionish ? AuditIssueSeverity.MEDIUM : AuditIssueSeverity.LOW)
                         .confidence(AuditIssueConfidence.FIRM)
@@ -100,5 +104,10 @@ public final class CookieSecurityCheck implements Check {
         String n = name.toLowerCase(Locale.ROOT);
         return n.contains("sess") || n.contains("sid") || n.contains("auth")
                 || n.contains("token") || n.contains("jwt");
+    }
+
+    private static boolean isCsrfTokenCookie(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        return n.contains("csrf") || n.contains("xsrf");
     }
 }

@@ -17,7 +17,21 @@ import java.util.regex.Pattern;
 /** A02: scans response bodies for high-confidence secret patterns. */
 public final class SensitiveDataExposureCheck implements Check {
 
-    private record Secret(Pattern pattern, String label, AuditIssueSeverity severity, boolean redact) {
+    private static final String DEFAULT_IMPACT =
+            "Exposing secrets in responses can lead to account or infrastructure compromise (OWASP A02).";
+    private static final String DEFAULT_REMEDIATION = "<p>Remove secrets from client-facing responses, rotate "
+            + "any exposed credential immediately, and store secrets server-side in a secrets manager.</p>";
+
+    /**
+     * @param impact      HTML sentence(s) explaining why a match matters
+     * @param remediation remediation HTML for this kind of secret
+     */
+    private record Secret(Pattern pattern, String label, AuditIssueSeverity severity, boolean redact,
+                          String impact, String remediation) {
+
+        Secret(Pattern pattern, String label, AuditIssueSeverity severity, boolean redact) {
+            this(pattern, label, severity, redact, DEFAULT_IMPACT, DEFAULT_REMEDIATION);
+        }
     }
 
     private static final List<Secret> SECRETS = List.of(
@@ -25,8 +39,18 @@ public final class SensitiveDataExposureCheck implements Check {
                     "private key block", AuditIssueSeverity.HIGH, false),
             new Secret(Pattern.compile("\\bAKIA[0-9A-Z]{16}\\b"),
                     "AWS access key ID", AuditIssueSeverity.HIGH, true),
+            // Firebase and Maps web apps ship Google API keys to the browser on purpose. What matters is
+            // whether the key is restricted, which the response cannot show, so this is a lead to check.
             new Secret(Pattern.compile("\\bAIza[0-9A-Za-z_\\-]{35}\\b"),
-                    "Google API key", AuditIssueSeverity.HIGH, true),
+                    "Google API key", AuditIssueSeverity.LOW, true,
+                    "Google API keys are often public by design: Firebase and Google Maps web apps have to ship "
+                            + "them to the browser. The risk depends on the key's API restrictions, which the "
+                            + "response does not show. An unrestricted key works for every API enabled in its "
+                            + "Google Cloud project, including billable ones such as the Gemini API (OWASP A02).",
+                    "<p>In the Google Cloud console (APIs &amp; Services &gt; Credentials), restrict the key to the "
+                            + "APIs it needs and to your site's HTTP referrers or app identifiers. Use separate keys "
+                            + "kept on the server for paid or privileged APIs, and never allow the Gemini API on a "
+                            + "key that is sent to browsers.</p>"),
             new Secret(Pattern.compile("\\bxox[baprs]-[0-9A-Za-z-]{10,48}\\b"),
                     "Slack token", AuditIssueSeverity.HIGH, true),
             new Secret(Pattern.compile("\\beyJ[A-Za-z0-9_\\-]{8,}\\.eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\b"),
@@ -57,10 +81,8 @@ public final class SensitiveDataExposureCheck implements Check {
                     .confidence(secret.severity() == AuditIssueSeverity.LOW
                             ? AuditIssueConfidence.TENTATIVE : AuditIssueConfidence.FIRM)
                     .detail("<p>The response body contains data matching a <b>" + Html.escape(secret.label())
-                            + "</b> pattern (<code>" + Html.escape(shown) + "</code>). Exposing secrets in responses "
-                            + "can lead to account or infrastructure compromise (OWASP A02).</p>")
-                    .remediation("<p>Remove secrets from client-facing responses, rotate any exposed credential "
-                            + "immediately, and store secrets server-side in a secrets manager.</p>")
+                            + "</b> pattern (<code>" + Html.escape(shown) + "</code>). " + secret.impact() + "</p>")
+                    .remediation(secret.remediation())
                     .responseMarkers(Http.markersFor(ctx.responseString, match, 5))
                     .endpointSpecific()
                     .build());
