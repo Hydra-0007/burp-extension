@@ -1,0 +1,104 @@
+package com.owasphelper.scan.checks;
+
+import burp.api.montoya.core.Marker;
+import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
+import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
+import com.owasphelper.model.OwaspCategory;
+import com.owasphelper.model.OwaspFinding;
+import com.owasphelper.scan.Check;
+import com.owasphelper.scan.CheckContext;
+import com.owasphelper.util.Html;
+import com.owasphelper.util.Http;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/** A02 / A05: inspects Set-Cookie attributes (Secure, HttpOnly, SameSite). */
+public final class CookieSecurityCheck implements Check {
+
+    @Override
+    public String id() {
+        return "cookie-security";
+    }
+
+    @Override
+    public List<OwaspFinding> run(CheckContext ctx) {
+        List<OwaspFinding> findings = new ArrayList<>();
+
+        for (String setCookie : Http.headerValues(ctx.responseHeaders, "Set-Cookie")) {
+            if (setCookie == null || setCookie.isBlank()) {
+                continue;
+            }
+            String[] parts = setCookie.split(";");
+            String nameValue = parts[0].trim();
+            int eq = nameValue.indexOf('=');
+            String cookieName = eq >= 0 ? nameValue.substring(0, eq).trim() : nameValue;
+            if (cookieName.isEmpty()) {
+                continue;
+            }
+
+            boolean secure = false;
+            boolean httpOnly = false;
+            boolean sameSite = false;
+            for (int i = 1; i < parts.length; i++) {
+                String attr = parts[i].trim().toLowerCase(Locale.ROOT);
+                if (attr.equals("secure")) {
+                    secure = true;
+                } else if (attr.equals("httponly")) {
+                    httpOnly = true;
+                } else if (attr.startsWith("samesite")) {
+                    sameSite = true;
+                }
+            }
+
+            boolean sessionish = looksLikeSession(cookieName);
+            List<Marker> markers = Http.markersForIgnoreCase(ctx.responseString, cookieName + "=", 3);
+            String safeName = Html.escape(cookieName);
+
+            if (ctx.https && !secure) {
+                findings.add(OwaspFinding.of(OwaspCategory.A02, "Cookie without Secure flag: " + cookieName)
+                        .severity(sessionish ? AuditIssueSeverity.MEDIUM : AuditIssueSeverity.LOW)
+                        .confidence(AuditIssueConfidence.FIRM)
+                        .detail("<p>The cookie <code>" + safeName + "</code> is set over HTTPS without the "
+                                + "<code>Secure</code> attribute, so it can be transmitted over unencrypted HTTP and "
+                                + "intercepted.</p>")
+                        .remediation("<p>Add the <code>Secure</code> attribute so the cookie is only sent over HTTPS.</p>")
+                        .responseMarkers(markers)
+                        .build());
+            }
+
+            if (!httpOnly) {
+                findings.add(OwaspFinding.of(OwaspCategory.A05, "Cookie without HttpOnly flag: " + cookieName)
+                        .severity(sessionish ? AuditIssueSeverity.MEDIUM : AuditIssueSeverity.LOW)
+                        .confidence(AuditIssueConfidence.FIRM)
+                        .detail("<p>The cookie <code>" + safeName + "</code> does not set <code>HttpOnly</code>, so it "
+                                + "is accessible to client-side JavaScript and can be stolen via XSS.</p>")
+                        .remediation("<p>Add the <code>HttpOnly</code> attribute unless the cookie must be read by "
+                                + "JavaScript.</p>")
+                        .responseMarkers(markers)
+                        .build());
+            }
+
+            if (!sameSite) {
+                findings.add(OwaspFinding.of(OwaspCategory.A05, "Cookie without SameSite attribute: " + cookieName)
+                        .severity(AuditIssueSeverity.LOW)
+                        .confidence(AuditIssueConfidence.FIRM)
+                        .detail("<p>The cookie <code>" + safeName + "</code> does not set a <code>SameSite</code> "
+                                + "attribute, which weakens protection against cross-site request forgery (CSRF).</p>")
+                        .remediation("<p>Set <code>SameSite=Lax</code> or <code>SameSite=Strict</code> as "
+                                + "appropriate for the cookie's purpose.</p>")
+                        .responseMarkers(markers)
+                        .build());
+            }
+        }
+
+        return findings;
+    }
+
+    private static boolean looksLikeSession(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        return n.contains("sess") || n.contains("sid") || n.contains("auth")
+                || n.contains("token") || n.contains("jwt");
+    }
+}

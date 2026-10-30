@@ -1,0 +1,20 @@
+# Build output
+build/
+out/
+.gradle/
+
+# Local Montoya jar used only for manual javac verification
+lib/
+
+# Compiled classes / artefacts
+*.class
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# OS
+.DS_Store
