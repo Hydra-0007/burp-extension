@@ -13,7 +13,6 @@ import burp.api.montoya.scanner.audit.insertionpoint.AuditInsertionPoint;
 import burp.api.montoya.scanner.audit.issues.AuditIssue;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
-import burp.api.montoya.scanner.scancheck.ActiveScanCheck;
 import com.owasphelper.model.OwaspCategory;
 import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.scan.FindingListener;
@@ -35,8 +34,11 @@ import static burp.api.montoya.scanner.AuditResult.auditResult;
  *
  * <p>Active checks run only during a Burp audit, which sends extra requests to the target. Run this
  * only against applications you are authorized to test.</p>
+ *
+ * <p>Like {@link com.owasphelper.scan.OwaspPassiveScanCheck}, it implements no Burp scanner interface;
+ * {@link com.owasphelper.scan.ScanCheckRegistration} adapts it to the API the running Burp has.</p>
  */
-public final class ActiveReflectedXssCheck implements ActiveScanCheck {
+public final class ActiveReflectedXssCheck {
 
     private static final String ISSUE_NAME = "Reflected cross-site scripting";
     private static final char[] ALPHANUM = "abcdefghijklmnopqrstuvwxyz0123456789".toCharArray();
@@ -49,12 +51,10 @@ public final class ActiveReflectedXssCheck implements ActiveScanCheck {
         this.logging = logging;
     }
 
-    @Override
     public String checkName() {
         return OwaspCategory.A03.issueName("Reflected XSS probe");
     }
 
-    @Override
     public AuditResult doCheck(HttpRequestResponse baseRequestResponse, AuditInsertionPoint insertionPoint, Http http) {
         List<AuditIssue> issues = new ArrayList<>();
         try {
@@ -130,7 +130,6 @@ public final class ActiveReflectedXssCheck implements ActiveScanCheck {
         return auditResult(issues);
     }
 
-    @Override
     public ConsolidationAction consolidateIssues(AuditIssue existingIssue, AuditIssue newIssue) {
         return existingIssue.name().equals(newIssue.name())
                 ? ConsolidationAction.KEEP_EXISTING

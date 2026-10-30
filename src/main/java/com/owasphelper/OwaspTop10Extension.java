@@ -4,10 +4,10 @@ import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.core.BurpSuiteEdition;
 import burp.api.montoya.logging.Logging;
-import burp.api.montoya.scanner.scancheck.ScanCheckType;
 import com.owasphelper.scan.Check;
 import com.owasphelper.scan.Checks;
 import com.owasphelper.scan.OwaspPassiveScanCheck;
+import com.owasphelper.scan.ScanCheckRegistration;
 import com.owasphelper.scan.checks.ActiveReflectedXssCheck;
 import com.owasphelper.ui.DashboardTab;
 
@@ -31,12 +31,11 @@ public class OwaspTop10Extension implements BurpExtension {
         DashboardTab dashboard = new DashboardTab();
         api.userInterface().registerSuiteTab("OWASP Top 10", dashboard.getUiComponent());
 
-        OwaspPassiveScanCheck scanCheck = new OwaspPassiveScanCheck(checks, dashboard, logging);
-        api.scanner().registerPassiveScanCheck(scanCheck, ScanCheckType.PER_REQUEST);
-
+        OwaspPassiveScanCheck passiveCheck = new OwaspPassiveScanCheck(checks, dashboard, logging);
         // Active check: only runs during an authorized Burp audit (it sends extra requests).
-        api.scanner().registerActiveScanCheck(
-                new ActiveReflectedXssCheck(dashboard, logging), ScanCheckType.PER_INSERTION_POINT);
+        ActiveReflectedXssCheck activeCheck = new ActiveReflectedXssCheck(dashboard, logging);
+        // Never reference Burp's scanner interfaces here: see ScanCheckRegistration for why.
+        String scannerApi = ScanCheckRegistration.register(api, passiveCheck, activeCheck);
 
         String edition = "Burp Suite";
         boolean professional = false;
@@ -51,6 +50,7 @@ public class OwaspTop10Extension implements BurpExtension {
         logging.logToOutput("========================================");
         logging.logToOutput(NAME + " loaded");
         logging.logToOutput("Edition: " + edition);
+        logging.logToOutput("Scanner API: " + scannerApi);
         logging.logToOutput("OWASP Top 10 (2021) passive checks: " + checks.size());
         for (Check c : checks) {
             logging.logToOutput("  - " + c.id());
