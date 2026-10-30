@@ -28,7 +28,9 @@ import java.util.TreeMap;
 
 /**
  * Suite tab that lists findings live, grouped for a quick OWASP overview.
- * Findings are de-duplicated per host + category + issue name to keep the view readable.
+ * Site-wide findings are de-duplicated per host + category + issue name to keep the view readable;
+ * endpoint-specific findings (see {@link OwaspFinding#endpointSpecific()}) per URL path instead, so
+ * the same bug on two pages is listed twice.
  * All model mutations happen on the Swing event dispatch thread.
  */
 public final class DashboardTab implements FindingListener {
@@ -83,7 +85,8 @@ public final class DashboardTab implements FindingListener {
     public void onFinding(OwaspFinding finding, String host, String url) {
         final String safeHost = host == null ? "" : host;
         final String safeUrl = url == null ? "" : url;
-        final String key = safeHost + "|" + finding.category().code() + "|" + finding.name();
+        final String scope = finding.endpointSpecific() ? withoutQuery(safeUrl) : "";
+        final String key = safeHost + "|" + scope + "|" + finding.category().code() + "|" + finding.name();
         SwingUtilities.invokeLater(() -> {
             if (!seen.add(key)) {
                 return;
@@ -143,6 +146,18 @@ public final class DashboardTab implements FindingListener {
             }
         }
         summary.setText(sb.toString());
+    }
+
+    /** The URL up to its path, e.g. "https://ex.com/search" for "https://ex.com/search?q=1#top". */
+    private static String withoutQuery(String url) {
+        int end = url.length();
+        for (char c : new char[]{'?', '#'}) {
+            int i = url.indexOf(c);
+            if (i >= 0 && i < end) {
+                end = i;
+            }
+        }
+        return url.substring(0, end);
     }
 
     private static String wrapHtml(String inner) {

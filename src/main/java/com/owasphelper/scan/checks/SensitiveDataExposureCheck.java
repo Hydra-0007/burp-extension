@@ -62,6 +62,7 @@ public final class SensitiveDataExposureCheck implements Check {
                     .remediation("<p>Remove secrets from client-facing responses, rotate any exposed credential "
                             + "immediately, and store secrets server-side in a secrets manager.</p>")
                     .responseMarkers(Http.markersFor(ctx.responseString, match, 5))
+                    .endpointSpecific()
                     .build());
         }
 

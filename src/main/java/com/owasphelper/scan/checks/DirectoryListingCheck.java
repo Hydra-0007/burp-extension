@@ -41,6 +41,7 @@ public final class DirectoryListingCheck implements Check {
                     .remediation("<p>Disable automatic directory indexing on the web server (for example Apache "
                             + "<code>Options -Indexes</code>, or remove nginx <code>autoindex on</code>).</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, "Index of /", 3))
+                    .endpointSpecific()
                     .build());
         }
 

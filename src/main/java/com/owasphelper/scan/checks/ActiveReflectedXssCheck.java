@@ -81,7 +81,11 @@ public final class ActiveReflectedXssCheck implements ActiveScanCheck {
 
             if (htmlResponse && angleBracketSurvived) {
                 String url = baseRequestResponse.request().url();
-                String detail = "<p>Input placed into the <code>" + Html.escape(insertionPoint.name())
+                String pointName = insertionPoint.name() == null ? "" : insertionPoint.name();
+                // One issue per insertion point: the name carries the parameter, so consolidateIssues and
+                // the dashboard keep a second vulnerable parameter instead of merging it into the first.
+                String issueName = ISSUE_NAME + ": " + pointName;
+                String detail = "<p>Input placed into the <code>" + Html.escape(pointName)
                         + "</code> insertion point was reflected in the HTML response with the <code>&lt;</code> "
                         + "character left unencoded, indicating a reflected cross-site scripting (XSS) vulnerability "
                         + "(OWASP A03).</p>"
@@ -105,7 +109,7 @@ public final class ActiveReflectedXssCheck implements ActiveScanCheck {
                 }
 
                 issues.add(AuditIssue.auditIssue(
-                        OwaspCategory.A03.issueName(ISSUE_NAME),
+                        OwaspCategory.A03.issueName(issueName),
                         detail,
                         remediation,
                         url,
@@ -116,7 +120,7 @@ public final class ActiveReflectedXssCheck implements ActiveScanCheck {
                         AuditIssueSeverity.HIGH,
                         evidence));
 
-                notifyDashboard(detail, remediation, baseRequestResponse, url);
+                notifyDashboard(issueName, detail, remediation, baseRequestResponse, url);
             }
         } catch (RuntimeException e) {
             if (logging != null) {
@@ -133,16 +137,18 @@ public final class ActiveReflectedXssCheck implements ActiveScanCheck {
                 : ConsolidationAction.KEEP_BOTH;
     }
 
-    private void notifyDashboard(String detail, String remediation, HttpRequestResponse base, String url) {
+    private void notifyDashboard(String issueName, String detail, String remediation, HttpRequestResponse base,
+                                 String url) {
         if (listener == null) {
             return;
         }
         try {
-            OwaspFinding finding = OwaspFinding.of(OwaspCategory.A03, ISSUE_NAME)
+            OwaspFinding finding = OwaspFinding.of(OwaspCategory.A03, issueName)
                     .severity(AuditIssueSeverity.HIGH)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail(detail)
                     .remediation(remediation)
+                    .endpointSpecific()
                     .build();
             String host = base.httpService() != null ? base.httpService().host() : "";
             listener.onFinding(finding, host, url);

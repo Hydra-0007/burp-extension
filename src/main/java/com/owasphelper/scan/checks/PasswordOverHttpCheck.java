@@ -39,6 +39,7 @@ public final class PasswordOverHttpCheck implements Check {
                     .remediation("<p>Serve all pages that collect credentials exclusively over HTTPS, redirect HTTP to "
                             + "HTTPS, and enable HSTS.</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, "type=\"password\"", 5))
+                    .endpointSpecific()
                     .build());
         }
 

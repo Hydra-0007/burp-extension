@@ -69,6 +69,7 @@ public final class ErrorMessageCheck implements Check {
                     .remediation("<p>Use parameterised queries / prepared statements, validate input, and return "
                             + "generic error pages while logging details server-side only.</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, sqlHit, 10))
+                    .endpointSpecific()
                     .build());
         }
 
@@ -83,6 +84,7 @@ public final class ErrorMessageCheck implements Check {
                     .remediation("<p>Disable debug/verbose errors in production and return generic error pages. Log "
                             + "full diagnostics server-side only.</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, traceHit, 10))
+                    .endpointSpecific()
                     .build());
         }
 

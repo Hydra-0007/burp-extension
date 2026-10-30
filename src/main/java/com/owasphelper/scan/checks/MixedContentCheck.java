@@ -43,6 +43,7 @@ public final class MixedContentCheck implements Check {
                             + "<code>https://</code> URLs) and consider a CSP "
                             + "<code>upgrade-insecure-requests</code> directive.</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, "http://", 10))
+                    .endpointSpecific()
                     .build());
         }
 
