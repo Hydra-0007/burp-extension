@@ -12,9 +12,9 @@ dependencies {
 }
 
 tasks.withType<JavaCompile> {
-    // Burp supports extensions compiled for Java 21 or lower.
-    sourceCompatibility = "21"
-    targetCompatibility = "21"
+    // Target Java 17 bytecode for the widest Burp compatibility: Burp installs run on a
+    // bundled Java 17 or Java 21 runtime, and a Java 17 runtime cannot load newer bytecode.
+    options.release.set(17)
     options.encoding = "UTF-8"
 }
 

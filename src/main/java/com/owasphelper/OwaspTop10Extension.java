@@ -44,8 +44,8 @@ public class OwaspTop10Extension implements BurpExtension {
             var version = api.burpSuite().version();
             edition = version.edition().displayName();
             professional = version.edition() == BurpSuiteEdition.PROFESSIONAL;
-        } catch (RuntimeException ignored) {
-            // version lookup is best-effort for the banner only
+        } catch (RuntimeException | LinkageError ignored) {
+            // version lookup is best-effort for the banner only; never let it break loading
         }
 
         logging.logToOutput("========================================");
