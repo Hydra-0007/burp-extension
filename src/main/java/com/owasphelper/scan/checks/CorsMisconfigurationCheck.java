@@ -7,12 +7,21 @@ import com.owasphelper.model.OwaspCategory;
 import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.scan.Check;
 import com.owasphelper.scan.CheckContext;
+import com.owasphelper.util.Html;
 import com.owasphelper.util.Http;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.List;
 
-/** A01: detects permissive or reflected CORS configurations. */
+/**
+ * A01: detects permissive or reflected CORS configurations.
+ *
+ * <p>Passive traffic only shows the origins the application itself sends, so an echoed
+ * {@code Origin} cannot be told apart from a correct allow-list. Those findings are tentative
+ * and ask the tester to confirm with an untrusted origin.</p>
+ */
 public final class CorsMisconfigurationCheck implements Check {
 
     @Override
@@ -37,14 +46,20 @@ public final class CorsMisconfigurationCheck implements Check {
 
         if (acao.equals("*")) {
             if (creds) {
+                // Browsers refuse to share a credentialed response whose allowed origin is "*", so the
+                // exposure is the same as a plain wildcard: only uncredentialed responses can be read.
                 findings.add(OwaspFinding.of(OwaspCategory.A01, "CORS wildcard origin combined with credentials")
-                        .severity(AuditIssueSeverity.HIGH)
+                        .severity(AuditIssueSeverity.LOW)
                         .confidence(AuditIssueConfidence.CERTAIN)
                         .detail("<p>The response sets <code>Access-Control-Allow-Origin: *</code> together with "
-                                + "<code>Access-Control-Allow-Credentials: true</code>. This is a contradictory and "
-                                + "insecure configuration that indicates a broken CORS policy.</p>")
-                        .remediation("<p>Never combine a wildcard origin with credentials. Echo only an explicit "
-                                + "allow-list of trusted origins when credentials are required.</p>")
+                                + "<code>Access-Control-Allow-Credentials: true</code>. Browsers refuse to share a "
+                                + "credentialed response when the allowed origin is <code>*</code>, so this does not "
+                                + "expose authenticated data. Any website can still read the response when it is "
+                                + "requested without credentials, as with any wildcard policy.</p>"
+                                + "<p>The combination is invalid, which suggests a hand-written CORS policy. Review it "
+                                + "for other mistakes, such as echoing the request <code>Origin</code>.</p>")
+                        .remediation("<p>Use <code>*</code> only for public resources that never need credentials. If "
+                                + "credentials are required, return a specific origin from an explicit allow-list.</p>")
                         .responseMarkers(markers)
                         .build());
             } else {
@@ -71,18 +86,30 @@ public final class CorsMisconfigurationCheck implements Check {
                             + "origins.</p>")
                     .responseMarkers(markers)
                     .build());
-        } else if (origin != null && !origin.isBlank() && acao.equalsIgnoreCase(origin.trim())) {
+        } else if (origin != null && !origin.isBlank() && acao.equalsIgnoreCase(origin.trim())
+                && !isSameOrigin(origin, ctx.url)) {
+            // A correct allow-list also echoes the allowed origin, and passive traffic only carries the
+            // application's own origins. Report a lead to confirm, not a confirmed vulnerability.
+            String safeOrigin = Html.escape(origin.trim());
+            String observed = "<p>The response echoes the request <code>Origin</code> (<code>" + safeOrigin
+                    + "</code>) in <code>Access-Control-Allow-Origin</code>"
+                    + (creds ? " and sets <code>Access-Control-Allow-Credentials: true</code>" : "") + ".</p>";
+            String impact = creds
+                    ? "If the server echoes any origin, any website can read authenticated responses, which is a "
+                    + "serious flaw."
+                    : "If the server echoes any origin, any website can read this resource.";
+            String howToConfirm = "To confirm, resend the request (for example in Repeater) with "
+                    + "<code>Origin: https://attacker.example</code>"
+                    + (creds
+                    ? ". If that origin is echoed back with credentials, treat this as High severity."
+                    : " and check whether that origin is echoed back.");
             findings.add(OwaspFinding.of(OwaspCategory.A01,
                     "CORS reflects the request Origin" + (creds ? " with credentials" : ""))
-                    .severity(creds ? AuditIssueSeverity.HIGH : AuditIssueSeverity.LOW)
-                    .confidence(creds ? AuditIssueConfidence.FIRM : AuditIssueConfidence.TENTATIVE)
-                    .detail("<p>The response reflects the request <code>Origin</code> header back in "
-                            + "<code>Access-Control-Allow-Origin</code>"
-                            + (creds
-                            ? " and sets <code>Access-Control-Allow-Credentials: true</code>. Any origin can then "
-                            + "read authenticated responses, which can lead to account compromise."
-                            : ". If reflection is unconditional, untrusted origins may read this resource.")
-                            + "</p>")
+                    .severity(creds ? AuditIssueSeverity.LOW : AuditIssueSeverity.INFORMATION)
+                    .confidence(AuditIssueConfidence.TENTATIVE)
+                    .detail(observed
+                            + "<p>This is correct if that origin is on the server's allow-list. " + impact
+                            + " Passive traffic cannot tell the two apart. " + howToConfirm + "</p>")
                     .remediation("<p>Validate the <code>Origin</code> against a server-side allow-list instead of "
                             + "reflecting it, and only send credentials to explicitly trusted origins.</p>")
                     .responseMarkers(markers)
@@ -90,5 +117,46 @@ public final class CorsMisconfigurationCheck implements Check {
         }
 
         return findings;
+    }
+
+    /** True when {@code origin} (e.g. {@code https://ex.com:8443}) is the request URL's own origin. */
+    private static boolean isSameOrigin(String origin, String url) {
+        URI o = originOf(origin.trim());
+        URI u = originOf(url);
+        return o != null && u != null
+                && o.getScheme().equalsIgnoreCase(u.getScheme())
+                && o.getHost().equalsIgnoreCase(u.getHost())
+                && effectivePort(o) == effectivePort(u);
+    }
+
+    /** Parses only the scheme://host[:port] prefix, so unusual characters in the path or query don't matter. */
+    private static URI originOf(String url) {
+        if (url == null) {
+            return null;
+        }
+        int schemeEnd = url.indexOf("://");
+        if (schemeEnd <= 0) {
+            return null;
+        }
+        int end = url.length();
+        for (char c : new char[]{'/', '?', '#'}) {
+            int i = url.indexOf(c, schemeEnd + 3);
+            if (i >= 0 && i < end) {
+                end = i;
+            }
+        }
+        try {
+            URI uri = new URI(url.substring(0, end));
+            return uri.getScheme() != null && uri.getHost() != null ? uri : null;
+        } catch (URISyntaxException e) {
+            return null;
+        }
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() >= 0) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
     }
 }

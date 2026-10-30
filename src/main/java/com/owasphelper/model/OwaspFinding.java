@@ -21,6 +21,7 @@ public final class OwaspFinding {
     private final String remediation;
     private final List<Marker> responseMarkers;
     private final List<Marker> requestMarkers;
+    private final boolean endpointSpecific;
 
     private OwaspFinding(Builder b) {
         this.category = b.category;
@@ -31,6 +32,7 @@ public final class OwaspFinding {
         this.remediation = b.remediation;
         this.responseMarkers = b.responseMarkers;
         this.requestMarkers = b.requestMarkers;
+        this.endpointSpecific = b.endpointSpecific;
     }
 
     public OwaspCategory category() {
@@ -65,6 +67,15 @@ public final class OwaspFinding {
         return requestMarkers;
     }
 
+    /**
+     * True when the finding belongs to one endpoint (for example a reflected parameter) rather than to
+     * site-wide configuration (for example a missing header). The dashboard lists endpoint-specific
+     * findings once per URL path and site-wide findings once per host.
+     */
+    public boolean endpointSpecific() {
+        return endpointSpecific;
+    }
+
     public static Builder of(OwaspCategory category, String name) {
         return new Builder(category, name);
     }
@@ -78,6 +89,7 @@ public final class OwaspFinding {
         private String remediation = "";
         private List<Marker> responseMarkers = new ArrayList<>();
         private List<Marker> requestMarkers = new ArrayList<>();
+        private boolean endpointSpecific;
 
         Builder(OwaspCategory category, String name) {
             this.category = category;
@@ -115,6 +127,12 @@ public final class OwaspFinding {
             if (markers != null) {
                 this.requestMarkers = markers;
             }
+            return this;
+        }
+
+        /** Marks the finding as belonging to one endpoint; see {@link OwaspFinding#endpointSpecific()}. */
+        public Builder endpointSpecific() {
+            this.endpointSpecific = true;
             return this;
         }
 

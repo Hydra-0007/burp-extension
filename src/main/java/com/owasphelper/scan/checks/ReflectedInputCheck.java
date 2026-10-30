@@ -95,6 +95,7 @@ public final class ReflectedInputCheck implements Check {
                             + "server-side. This is a passive observation and requires manual confirmation.</p>")
                     .responseMarkers(Http.markersFor(ctx.responseString, needle, 10))
                     .requestMarkers(requestMarkers)
+                    .endpointSpecific()
                     .build());
         }
 

@@ -15,10 +15,10 @@ dashboard tab. It also ships one opt-in **active** check (reflected XSS) that ru
 | Check | OWASP category | Typical severity | Notes |
 |---|---|---|---|
 | Missing CSP / `X-Content-Type-Options` / clickjacking / `Referrer-Policy` / `Permissions-Policy` | A05 Security Misconfiguration | Low / Info | HTML responses only |
-| HSTS not enforced / weak `max-age` | A02 Cryptographic Failures | Low / Info | HTTPS responses |
+| HSTS missing, ignored (no valid `max-age`), disabled (`max-age=0`) or short `max-age` | A02 Cryptographic Failures | Low / Info | HTTPS responses |
 | Cookie without `Secure` | A02 Cryptographic Failures | Medium / Low | `Secure` checked on HTTPS |
-| Cookie without `HttpOnly` / `SameSite` | A05 Security Misconfiguration | Medium / Low | session-named cookies rated higher |
-| CORS wildcard, `null`, or reflected origin (esp. with credentials) | A01 Broken Access Control | High / Low | credentials + reflection = High |
+| Cookie without `HttpOnly` / `SameSite` | A05 Security Misconfiguration | Medium / Low | session-named cookies rated higher; CSRF token cookies (`XSRF-TOKEN`, `csrftoken`) skip the `HttpOnly` check because page script must read them |
+| CORS wildcard, `null`, or reflected origin | A01 Broken Access Control | High / Medium / Low / Info | `null` + credentials = High; a reflected origin is a tentative lead, since passive traffic can't show whether untrusted origins are accepted |
 | Software/version disclosure (`Server`, `X-Powered-By`, `X-AspNet-Version`, …) | A06 Vulnerable & Outdated Components | Low | |
 | Database error message in body | A03 Injection | Medium | strong SQLi signal |
 | Stack trace / verbose error in body | A05 Security Misconfiguration | Low (tentative) | |
@@ -28,7 +28,7 @@ dashboard tab. It also ships one opt-in **active** check (reflected XSS) that ru
 | Mixed content (HTTP sub-resource on HTTPS page) | A02 Cryptographic Failures | Medium | `src="http://…"` |
 | Directory listing enabled | A05 Security Misconfiguration | Medium | autoindex pages |
 | Technology fingerprint via cookie name | A06 Vulnerable & Outdated Components | Info | `PHPSESSID`, `JSESSIONID`, … |
-| Secret / sensitive data in body | A02 Cryptographic Failures | High / Low | private keys, AWS/Google/Slack keys, JWTs |
+| Secret / sensitive data in body | A02 Cryptographic Failures | High / Low | private keys, AWS/Slack keys = High; Google API keys and JWTs = Low (Google keys are often public by design, e.g. Firebase) |
 
 ### Active check (audit only)
 
@@ -36,17 +36,20 @@ dashboard tab. It also ships one opt-in **active** check (reflected XSS) that ru
 |---|---|---|---|
 | Reflected XSS probe | A03 Injection | High | injects a benign unique marker + `<"'>` and flags when `<` is reflected **unencoded** in an HTML response |
 
-> The active check runs **only during a Burp audit** — passive browsing never triggers it. It sends a few
-> extra requests per insertion point containing a harmless marker; it does **not** inject working script.
+> The active check runs **only during a Burp audit** — passive browsing never triggers it. It sends one
+> extra request per insertion point containing a harmless marker; it does **not** inject working script.
 > Use active audits only against targets you are authorized to test.
 
 Every issue carries OWASP-labelled detail, remediation guidance, and highlighted evidence (request/response markers).
 
 ## Requirements
 
-- **Burp Suite Professional** (the Scanner runs passive checks; Community has no automated scanning).
-- **JDK 21** or newer to build. Burp runs the compiled extension on its own Java 21 runtime, so the build
-  targets Java 21 bytecode.
+- **Burp Suite Professional 2025.6 or later** (the Scanner runs passive checks; Community has no automated
+  scanning). The extension uses the scan check API (`PassiveScanCheck` / `ActiveScanCheck`) that arrived in
+  Montoya API 2025.6, so older Burp versions fail to load it with
+  `NoClassDefFoundError: burp/api/montoya/scanner/scancheck/PassiveScanCheck`.
+- **JDK 17** or newer to build. The build targets Java 17 bytecode, the same level as the Montoya API jar;
+  Burp runs extensions on its own Java 21+ runtime, which loads it.
 
 ## Build
 
@@ -85,9 +88,11 @@ Then:
 
 ## Using the dashboard
 
-The **OWASP Top 10** tab lists findings live (de-duplicated per host + category + issue), with a summary of
-counts per OWASP category. Select a row to read the full detail, remediation, and background. **Clear** resets
-the view.
+The **OWASP Top 10** tab lists findings live, with a summary of counts per OWASP category. Site-wide findings
+(headers, cookies, HSTS, CORS, version banners) are listed once per host + category + issue. Findings that
+belong to one page (XSS, SQL errors, reflected input, secrets, directory listings, mixed content, password
+forms) are listed once per URL path, so the same bug on `/search` and `/profile` shows as two rows. Select a
+row to read the full detail, remediation, and background. **Clear** resets the view.
 
 ## Project layout
 
@@ -129,6 +134,9 @@ src/main/resources/META-INF/services/burp.api.montoya.BurpExtension   # entry-po
 
 2. Register it in `Checks.all()`.
 
+If a finding belongs to one page rather than the whole site, call `.endpointSpecific()` on its builder so the
+dashboard lists it per URL path.
+
 `CheckContext` gives you the pre-parsed request, response, headers, body, content-type flags, scheme, and
 host so individual checks stay small. Checks must be stateless and thread-safe (Burp calls them on scanner
 threads).
@@ -145,8 +153,8 @@ curl -s -o lib/montoya-api-2026.7.jar \
   https://repo1.maven.org/maven2/net/portswigger/burp/extensions/montoya-api/2026.7/montoya-api-2026.7.jar
 
 # compile the extension and the harness
-javac --release 21 -cp lib/montoya-api-2026.7.jar -d out $(find src/main/java -name '*.java')
-javac --release 21 -cp "out:lib/montoya-api-2026.7.jar" -d testout test/RunChecks.java
+javac --release 17 -cp lib/montoya-api-2026.7.jar -d out $(find src/main/java -name '*.java')
+javac --release 17 -cp "out:lib/montoya-api-2026.7.jar" -d testout test/RunChecks.java
 
 # run
 java -cp "testout:out:lib/montoya-api-2026.7.jar" RunChecks
@@ -154,8 +162,8 @@ java -cp "testout:out:lib/montoya-api-2026.7.jar" RunChecks
 
 ## Notes and limitations
 
-- Passive checks observe only what is in the traffic; they do not prove exploitability. Reflected-input and
-  stack-trace findings are **tentative** and need manual confirmation.
+- Passive checks observe only what is in the traffic; they do not prove exploitability. Reflected-input,
+  reflected-CORS-origin and stack-trace findings are **tentative** and need manual confirmation.
 - Header/cookie findings are scoped to reduce noise (for example header checks run on HTML responses). Tune
   the checks in `scan/checks/` to fit your target.
 - This complements, and does not replace, Burp's native scanner — run both.
