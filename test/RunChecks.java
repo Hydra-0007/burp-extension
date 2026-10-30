@@ -81,7 +81,7 @@ public class RunChecks {
                 resp(200, List.of(h("Content-Type", "application/json"),
                         h("Access-Control-Allow-Origin", "*"),
                         h("Access-Control-Allow-Credentials", "true")), "{}"));
-        check("CORS wildcard+credentials HIGH", countName(f5, "wildcard origin combined with credentials") == 1);
+        check("CORS wildcard+credentials flagged", countName(f5, "wildcard origin combined with credentials") == 1);
 
         // 5b. CORS reflected origin + credentials.
         List<OwaspFinding> f5b = run(scan, req("GET", "https://api.ex.com/data", "api.ex.com", true,
