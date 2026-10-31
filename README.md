@@ -117,14 +117,23 @@ The jar contains only this extension's classes.
 To upgrade from an older version, select **OWASP Top 10 Helper** in **Extensions → Installed**, click
 **Remove**, then add the new jar.
 
-Then, in **Burp Pro**:
+Then, in **Burp Pro**, the checks run whenever Burp Scanner audits traffic:
 
-- **Scan → Passive audit** must be enabled.
-- Add your target to **Target → Scope** so Burp audits it.
-- Browse the application (or send items to the scanner). Passive findings appear in **Target → Issues** and in
-  the **OWASP Top 10** tab.
-- To exercise the **active** reflected-XSS check, run an **active audit** (right-click a request → *Scan*, or
-  *Do active scan*) against an authorized target.
+- **Browsing:** by default Burp Pro has a live audit task on the **Dashboard** that passively audits Proxy
+  traffic. Browse the application through Burp, and findings appear in the **OWASP Top 10** tab and in Burp's
+  Issues list (click **All issues** at the bottom of the window).
+- **If the tab stays empty,** check the Dashboard's **Tasks** list. Burp pauses all tasks when you reopen a
+  saved project, so resume them with the play/pause button at the top of the list, and make sure the live
+  audit task's **Capturing** toggle is on. If there is no live audit task, click **New live task**, choose
+  **Passively scan all traffic through Proxy** under **Choose predefined task**, and click **OK**.
+- **Repeater:** Burp's default task covers only the Proxy. Repeater requests are checked only if you add
+  **Repeater** to the **Tools scope** of a passive live audit task.
+- **Traffic from before the extension was loaded:** select the requests in **Proxy → HTTP history** or
+  **Target → Site map**, right-click and choose **Do passive scan**.
+- **Active reflected-XSS check:** right-click a request and choose **Do active scan**, or start a scan from
+  the Dashboard, against a target you are authorized to test. Passive auditing never runs it.
+- Extension scan checks are on by default in scans. If a scan doesn't run them, open the scan launcher's
+  **Scan configuration** tab and check **Audit configuration → Scan checks → Extension**.
 
 In **Burp Community**:
 
