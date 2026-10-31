@@ -13,7 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
 
-/** A06: identifies server-side technology disclosed through well-known cookie names. */
+/** Supply chain (outdated components): identifies server-side technology disclosed through well-known cookie names. */
 public final class TechnologyFingerprintCookieCheck implements Check {
 
     /** A framework's default cookie name, matched case-insensitively against the whole cookie name. */
@@ -47,7 +47,7 @@ public final class TechnologyFingerprintCookieCheck implements Check {
 
     @Override
     public String id() {
-        return "A06-tech-fingerprint-cookie";
+        return "tech-fingerprint-cookie";
     }
 
     @Override
@@ -66,13 +66,13 @@ public final class TechnologyFingerprintCookieCheck implements Check {
                 continue;
             }
 
-            findings.add(OwaspFinding.of(OwaspCategory.A06,
+            findings.add(OwaspFinding.of(OwaspCategory.SUPPLY_CHAIN_FAILURES,
                     "Technology disclosed via cookie name: " + cookieName)
                     .severity(AuditIssueSeverity.INFORMATION)
                     .confidence(fp.confidence())
                     .detail("<p>The cookie <code>" + Html.escape(cookieName) + "</code> indicates the application "
                             + "uses <b>" + Html.escape(fp.tech()) + "</b>. Technology fingerprints help an attacker "
-                            + "focus on version-specific vulnerabilities (OWASP A06).</p>")
+                            + "focus on version-specific vulnerabilities.</p>")
                     .remediation("<p>Rename framework default session cookies to a neutral value to reduce "
                             + "fingerprinting, and keep the underlying component fully patched.</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, cookieName + "=", 3))

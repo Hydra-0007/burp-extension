@@ -11,12 +11,12 @@ import com.owasphelper.util.Http;
 import java.util.ArrayList;
 import java.util.List;
 
-/** A05: detects web-server directory listing (autoindex) pages. */
+/** Security misconfiguration: detects web-server directory listing (autoindex) pages. */
 public final class DirectoryListingCheck implements Check {
 
     @Override
     public String id() {
-        return "A05-directory-listing";
+        return "directory-listing";
     }
 
     @Override
@@ -32,12 +32,12 @@ public final class DirectoryListingCheck implements Check {
                 || ctx.bodyLower.contains("last modified"));
 
         if (looksLikeListing) {
-            findings.add(OwaspFinding.of(OwaspCategory.A05, "Directory listing enabled")
+            findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Directory listing enabled")
                     .severity(AuditIssueSeverity.MEDIUM)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>The response appears to be an automatic directory listing ("
                             + "<code>Index of /</code>). Directory listings expose file names and structure that "
-                            + "can reveal backups, source, or other sensitive files (OWASP A05).</p>")
+                            + "can reveal backups, source, or other sensitive files.</p>")
                     .remediation("<p>Disable automatic directory indexing on the web server (for example Apache "
                             + "<code>Options -Indexes</code>, or remove nginx <code>autoindex on</code>).</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, "Index of /", 3))

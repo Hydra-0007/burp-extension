@@ -12,7 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
 
-/** A02: flags HTTPS pages that load sub-resources over cleartext HTTP (mixed content). */
+/** Cryptographic failures: flags HTTPS pages that load sub-resources over cleartext HTTP (mixed content). */
 public final class MixedContentCheck implements Check {
 
     // Matches src="http://..." on scripts, images, iframes, media — genuine sub-resources.
@@ -21,7 +21,7 @@ public final class MixedContentCheck implements Check {
 
     @Override
     public String id() {
-        return "A02-mixed-content";
+        return "mixed-content";
     }
 
     @Override
@@ -32,13 +32,13 @@ public final class MixedContentCheck implements Check {
         }
 
         if (HTTP_SUBRESOURCE.matcher(ctx.body).find()) {
-            findings.add(OwaspFinding.of(OwaspCategory.A02, "Mixed content: sub-resource loaded over HTTP")
+            findings.add(OwaspFinding.of(OwaspCategory.CRYPTOGRAPHIC_FAILURES, "Mixed content: sub-resource loaded over HTTP")
                     .severity(AuditIssueSeverity.MEDIUM)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>This HTTPS page references at least one sub-resource over cleartext "
                             + "<code>http://</code> (for example a script, image or iframe <code>src</code>). "
                             + "Mixed content can be intercepted or modified in transit, undermining the TLS "
-                            + "protection of the page (OWASP A02).</p>")
+                            + "protection of the page.</p>")
                     .remediation("<p>Load all sub-resources over HTTPS (use protocol-relative or absolute "
                             + "<code>https://</code> URLs) and consider a CSP "
                             + "<code>upgrade-insecure-requests</code> directive.</p>")

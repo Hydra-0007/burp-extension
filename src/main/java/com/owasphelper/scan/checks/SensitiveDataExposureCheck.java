@@ -14,11 +14,11 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** A02: scans response bodies for high-confidence secret patterns. */
+/** Cryptographic failures: scans response bodies for high-confidence secret patterns. */
 public final class SensitiveDataExposureCheck implements Check {
 
     private static final String DEFAULT_IMPACT =
-            "Exposing secrets in responses can lead to account or infrastructure compromise (OWASP A02).";
+            "Exposing secrets in responses can lead to account or infrastructure compromise.";
     private static final String DEFAULT_REMEDIATION = "<p>Remove secrets from client-facing responses, rotate "
             + "any exposed credential immediately, and store secrets server-side in a secrets manager.</p>";
 
@@ -46,7 +46,7 @@ public final class SensitiveDataExposureCheck implements Check {
                     "Google API keys are often public by design: Firebase and Google Maps web apps have to ship "
                             + "them to the browser. The risk depends on the key's API restrictions, which the "
                             + "response does not show. An unrestricted key works for every API enabled in its "
-                            + "Google Cloud project, including billable ones such as the Gemini API (OWASP A02).",
+                            + "Google Cloud project, including billable ones such as the Gemini API.",
                     "<p>In the Google Cloud console (APIs &amp; Services &gt; Credentials), restrict the key to the "
                             + "APIs it needs and to your site's HTTP referrers or app identifiers. Use separate keys "
                             + "kept on the server for paid or privileged APIs, and never allow the Gemini API on a "
@@ -58,7 +58,7 @@ public final class SensitiveDataExposureCheck implements Check {
 
     @Override
     public String id() {
-        return "A02-sensitive-data";
+        return "sensitive-data";
     }
 
     @Override
@@ -76,7 +76,7 @@ public final class SensitiveDataExposureCheck implements Check {
             String match = m.group();
             String shown = secret.redact() ? redact(match) : match;
 
-            findings.add(OwaspFinding.of(OwaspCategory.A02, "Possible " + secret.label() + " exposed in response")
+            findings.add(OwaspFinding.of(OwaspCategory.CRYPTOGRAPHIC_FAILURES, "Possible " + secret.label() + " exposed in response")
                     .severity(secret.severity())
                     .confidence(secret.severity() == AuditIssueSeverity.LOW
                             ? AuditIssueConfidence.TENTATIVE : AuditIssueConfidence.FIRM)

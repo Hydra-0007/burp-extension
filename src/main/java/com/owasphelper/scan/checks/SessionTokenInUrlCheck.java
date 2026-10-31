@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
-/** A07: flags session identifiers or credentials carried in the URL query string. */
+/** Authentication failures: flags session identifiers or credentials carried in the URL query string. */
 public final class SessionTokenInUrlCheck implements Check {
 
     private static final Set<String> STRONG_NAMES = Set.of(
@@ -31,7 +31,7 @@ public final class SessionTokenInUrlCheck implements Check {
 
     @Override
     public String id() {
-        return "A07-token-in-url";
+        return "token-in-url";
     }
 
     @Override
@@ -58,13 +58,13 @@ public final class SessionTokenInUrlCheck implements Check {
                 // offsets unavailable -> skip request highlight
             }
 
-            findings.add(OwaspFinding.of(OwaspCategory.A07, "Session token or credential in URL: " + p.name())
+            findings.add(OwaspFinding.of(OwaspCategory.AUTHENTICATION_FAILURES, "Session token or credential in URL: " + p.name())
                     .severity(AuditIssueSeverity.MEDIUM)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>The URL contains a sensitive parameter <code>" + Html.escape(p.name()) + "</code> that "
                             + "appears to carry a session identifier or credential. Values in the URL are stored in "
-                            + "browser history, server and proxy logs, and leak via the <code>Referer</code> header "
-                            + "(OWASP A07).</p>")
+                            + "browser history, server and proxy logs, and leak via the <code>Referer</code> "
+                            + "header.</p>")
                     .remediation("<p>Transport session tokens in cookies (with <code>Secure</code>, "
                             + "<code>HttpOnly</code> and <code>SameSite</code>) or request headers, never in the "
                             + "URL/query string.</p>")

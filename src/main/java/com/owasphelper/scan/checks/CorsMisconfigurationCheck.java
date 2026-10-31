@@ -16,7 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * A01: detects permissive or reflected CORS configurations.
+ * Broken access control: detects permissive or reflected CORS configurations.
  *
  * <p>Passive traffic only shows the origins the application itself sends, so an echoed
  * {@code Origin} cannot be told apart from a correct allow-list. Those findings are tentative
@@ -26,7 +26,7 @@ public final class CorsMisconfigurationCheck implements Check {
 
     @Override
     public String id() {
-        return "A01-cors";
+        return "cors";
     }
 
     @Override
@@ -48,7 +48,7 @@ public final class CorsMisconfigurationCheck implements Check {
             if (creds) {
                 // Browsers refuse to share a credentialed response whose allowed origin is "*", so the
                 // exposure is the same as a plain wildcard: only uncredentialed responses can be read.
-                findings.add(OwaspFinding.of(OwaspCategory.A01, "CORS wildcard origin combined with credentials")
+                findings.add(OwaspFinding.of(OwaspCategory.BROKEN_ACCESS_CONTROL, "CORS wildcard origin combined with credentials")
                         .severity(AuditIssueSeverity.LOW)
                         .confidence(AuditIssueConfidence.CERTAIN)
                         .detail("<p>The response sets <code>Access-Control-Allow-Origin: *</code> together with "
@@ -63,7 +63,7 @@ public final class CorsMisconfigurationCheck implements Check {
                         .responseMarkers(markers)
                         .build());
             } else {
-                findings.add(OwaspFinding.of(OwaspCategory.A01, "CORS allows any origin (wildcard)")
+                findings.add(OwaspFinding.of(OwaspCategory.BROKEN_ACCESS_CONTROL, "CORS allows any origin (wildcard)")
                         .severity(AuditIssueSeverity.LOW)
                         .confidence(AuditIssueConfidence.CERTAIN)
                         .detail("<p>The response sets <code>Access-Control-Allow-Origin: *</code>, allowing any "
@@ -75,7 +75,7 @@ public final class CorsMisconfigurationCheck implements Check {
                         .build());
             }
         } else if (acao.equalsIgnoreCase("null")) {
-            findings.add(OwaspFinding.of(OwaspCategory.A01, "CORS allows the \"null\" origin")
+            findings.add(OwaspFinding.of(OwaspCategory.BROKEN_ACCESS_CONTROL, "CORS allows the \"null\" origin")
                     .severity(creds ? AuditIssueSeverity.HIGH : AuditIssueSeverity.MEDIUM)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>The response allows the <code>null</code> origin via "
@@ -103,7 +103,7 @@ public final class CorsMisconfigurationCheck implements Check {
                     + (creds
                     ? ". If that origin is echoed back with credentials, treat this as High severity."
                     : " and check whether that origin is echoed back.");
-            findings.add(OwaspFinding.of(OwaspCategory.A01,
+            findings.add(OwaspFinding.of(OwaspCategory.BROKEN_ACCESS_CONTROL,
                     "CORS reflects the request Origin" + (creds ? " with credentials" : ""))
                     .severity(creds ? AuditIssueSeverity.LOW : AuditIssueSeverity.INFORMATION)
                     .confidence(AuditIssueConfidence.TENTATIVE)

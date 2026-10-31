@@ -13,8 +13,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * A03 / A05: detects database error messages (strong SQL-injection signal) and
- * verbose stack traces in response bodies.
+ * Injection and exceptional conditions: detects database error messages (strong SQL-injection
+ * signal) and verbose stack traces in response bodies.
  */
 public final class ErrorMessageCheck implements Check {
 
@@ -47,7 +47,7 @@ public final class ErrorMessageCheck implements Check {
 
     @Override
     public String id() {
-        return "A03-error-messages";
+        return "error-messages";
     }
 
     @Override
@@ -59,13 +59,12 @@ public final class ErrorMessageCheck implements Check {
 
         String sqlHit = firstHit(ctx.bodyLower, SQL_SIGNATURES);
         if (sqlHit != null) {
-            findings.add(OwaspFinding.of(OwaspCategory.A03, "Database error message disclosed")
+            findings.add(OwaspFinding.of(OwaspCategory.INJECTION, "Database error message disclosed")
                     .severity(AuditIssueSeverity.MEDIUM)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>The response body contains a database error signature "
                             + "(<code>" + Html.escape(sqlHit) + "</code>). Verbose SQL errors often indicate that user "
-                            + "input reaches a query unsanitised and are a strong signal of SQL injection "
-                            + "(OWASP A03).</p>")
+                            + "input reaches a query unsanitised and are a strong signal of SQL injection.</p>")
                     .remediation("<p>Use parameterised queries / prepared statements, validate input, and return "
                             + "generic error pages while logging details server-side only.</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, sqlHit, 10))
@@ -75,12 +74,12 @@ public final class ErrorMessageCheck implements Check {
 
         String traceHit = firstHit(ctx.bodyLower, TRACE_SIGNATURES);
         if (traceHit != null) {
-            findings.add(OwaspFinding.of(OwaspCategory.A05, "Stack trace / verbose error disclosed")
+            findings.add(OwaspFinding.of(OwaspCategory.EXCEPTIONAL_CONDITIONS, "Stack trace / verbose error disclosed")
                     .severity(AuditIssueSeverity.LOW)
                     .confidence(AuditIssueConfidence.TENTATIVE)
                     .detail("<p>The response body appears to contain a stack trace or verbose error "
                             + "(<code>" + Html.escape(traceHit) + "</code>). This can leak framework, file-path and "
-                            + "logic details useful to an attacker (OWASP A05).</p>")
+                            + "logic details useful to an attacker.</p>")
                     .remediation("<p>Disable debug/verbose errors in production and return generic error pages. Log "
                             + "full diagnostics server-side only.</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, traceHit, 10))

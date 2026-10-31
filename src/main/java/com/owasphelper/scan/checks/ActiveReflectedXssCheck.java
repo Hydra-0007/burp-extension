@@ -14,6 +14,7 @@ import burp.api.montoya.scanner.audit.issues.AuditIssue;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
 import com.owasphelper.model.OwaspCategory;
+import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.scan.FindingListener;
 import com.owasphelper.util.Html;
@@ -22,12 +23,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
 
 import static burp.api.montoya.core.ByteArray.byteArray;
 import static burp.api.montoya.scanner.AuditResult.auditResult;
 
 /**
- * A03 (active): injects a unique, benign marker followed by the characters {@code <"'>} into each
+ * Injection (active): injects a unique, benign marker followed by the characters {@code <"'>} into each
  * insertion point and reports a reflected-XSS issue when the {@code <} character is reflected
  * unencoded in an HTML response. It never injects executable script — it only tests whether output
  * encoding neutralises the dangerous characters.
@@ -45,14 +47,16 @@ public final class ActiveReflectedXssCheck {
 
     private final FindingListener listener;
     private final Logging logging;
+    private final Supplier<OwaspEdition> edition;
 
-    public ActiveReflectedXssCheck(FindingListener listener, Logging logging) {
+    public ActiveReflectedXssCheck(FindingListener listener, Logging logging, Supplier<OwaspEdition> edition) {
         this.listener = listener;
         this.logging = logging;
+        this.edition = edition;
     }
 
     public String checkName() {
-        return OwaspCategory.A03.issueName("Reflected XSS probe");
+        return "OWASP Top 10 Helper: reflected XSS probe";
     }
 
     public AuditResult doCheck(HttpRequestResponse baseRequestResponse, AuditInsertionPoint insertionPoint, Http http) {
@@ -87,8 +91,8 @@ public final class ActiveReflectedXssCheck {
                 String issueName = ISSUE_NAME + ": " + pointName;
                 String detail = "<p>Input placed into the <code>" + Html.escape(pointName)
                         + "</code> insertion point was reflected in the HTML response with the <code>&lt;</code> "
-                        + "character left unencoded, indicating a reflected cross-site scripting (XSS) vulnerability "
-                        + "(OWASP A03).</p>"
+                        + "character left unencoded, indicating a reflected cross-site scripting (XSS) "
+                        + "vulnerability.</p>"
                         + "<p>A unique benign marker was injected (<code>" + Html.escape(payload)
                         + "</code>); no script was executed by this check. Confirm the injection context and build a "
                         + "proof-of-concept manually.</p>";
@@ -109,18 +113,19 @@ public final class ActiveReflectedXssCheck {
                 }
 
                 issues.add(AuditIssue.auditIssue(
-                        OwaspCategory.A03.issueName(issueName),
+                        OwaspCategory.INJECTION.issueName(edition.get(), issueName),
                         detail,
                         remediation,
                         url,
                         AuditIssueSeverity.HIGH,
                         AuditIssueConfidence.FIRM,
-                        OwaspCategory.A03.background(),
-                        OwaspCategory.A03.remediationBackground(),
+                        OwaspCategory.INJECTION.background(),
+                        OwaspCategory.INJECTION.remediationBackground(),
                         AuditIssueSeverity.HIGH,
                         evidence));
 
-                notifyDashboard(issueName, detail, remediation, baseRequestResponse, url);
+                notifyDashboard(issueName, detail, remediation, baseRequestResponse, url, evidence,
+                        requestMarkers, responseMarkers);
             }
         } catch (RuntimeException e) {
             if (logging != null) {
@@ -137,20 +142,23 @@ public final class ActiveReflectedXssCheck {
     }
 
     private void notifyDashboard(String issueName, String detail, String remediation, HttpRequestResponse base,
-                                 String url) {
+                                 String url, HttpRequestResponse evidence, List<Marker> requestMarkers,
+                                 List<Marker> responseMarkers) {
         if (listener == null) {
             return;
         }
         try {
-            OwaspFinding finding = OwaspFinding.of(OwaspCategory.A03, issueName)
+            OwaspFinding finding = OwaspFinding.of(OwaspCategory.INJECTION, issueName)
                     .severity(AuditIssueSeverity.HIGH)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail(detail)
                     .remediation(remediation)
+                    .requestMarkers(requestMarkers)
+                    .responseMarkers(responseMarkers)
                     .endpointSpecific()
                     .build();
             String host = base.httpService() != null ? base.httpService().host() : "";
-            listener.onFinding(finding, host, url);
+            listener.onFinding(finding, host, url, evidence);
         } catch (RuntimeException ignored) {
             // dashboard notification must never break scanning
         }

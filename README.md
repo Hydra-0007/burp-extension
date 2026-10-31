@@ -1,59 +1,95 @@
 # OWASP Top 10 Helper — Burp Suite extension
 
-A Burp Suite **Professional** extension (Java, [Montoya API](https://portswigger.net/burp/documentation/desktop/extend-burp/extensions/creating)) that
-**passively** inspects the traffic already flowing through Burp and flags indicators mapped to the
-**OWASP Top 10 (2021)**. It adds findings to Burp's **Issues** list and to a dedicated **OWASP Top 10**
-dashboard tab. It also ships one opt-in **active** check (reflected XSS) that runs during Burp audits.
+A Burp Suite **Professional** and **Community** extension (Java, [Montoya API](https://portswigger.net/burp/documentation/desktop/extend-burp/extensions/creating))
+that **passively** inspects the traffic already flowing through Burp and flags indicators mapped to the
+[**OWASP Top 10:2025**](https://top10.owasp.org/2025), or to the 2021 edition if you prefer. Findings are listed
+in a dedicated **OWASP Top 10** tab, where you can read the request and response behind each one, send the
+request to Repeater, and export a report. In Burp Pro the findings are also added to Burp's **Issues** list,
+and one opt-in **active** check (reflected XSS) runs during Burp audits.
 
 > **Authorized use only.** Run this only against applications you own or are explicitly permitted to test.
 > The **passive** checks inspect responses Burp already received and send nothing of their own. The single
-> **active** check (reflected-XSS probe) runs only during a Burp audit and injects a benign unique marker —
-> not working exploit code — to test whether output encoding neutralises dangerous characters.
+> **active** check (reflected-XSS probe, Burp Pro only) runs only during a Burp audit and injects a benign
+> unique marker, not working exploit code, to test whether output encoding neutralises dangerous characters.
 
 ## What it checks
 
-| Check | OWASP category | Typical severity | Notes |
-|---|---|---|---|
-| Missing CSP / `X-Content-Type-Options` / clickjacking / `Referrer-Policy` / `Permissions-Policy` | A05 Security Misconfiguration | Low / Info | HTML responses only |
-| HSTS missing, ignored (no valid `max-age`), disabled (`max-age=0`) or short `max-age` | A02 Cryptographic Failures | Low / Info | HTTPS responses |
-| Cookie without `Secure` | A02 Cryptographic Failures | Medium / Low | `Secure` checked on HTTPS |
-| Cookie without `HttpOnly` / `SameSite` | A05 Security Misconfiguration | Medium / Low | session-named cookies rated higher; CSRF token cookies (`XSRF-TOKEN`, `csrftoken`) skip the `HttpOnly` check because page script must read them |
-| CORS wildcard, `null`, or reflected origin | A01 Broken Access Control | High / Medium / Low / Info | `null` + credentials = High; a reflected origin is a tentative lead, since passive traffic can't show whether untrusted origins are accepted |
-| Software/version disclosure (`Server`, `X-Powered-By`, `X-AspNet-Version`, …) | A06 Vulnerable & Outdated Components | Low | |
-| Database error message in body | A03 Injection | Medium | strong SQLi signal |
-| Stack trace / verbose error in body | A05 Security Misconfiguration | Low (tentative) | |
-| Request parameter reflected in response | A03 Injection | Info (tentative) | XSS hunting aid, confirm manually |
-| Password field over cleartext HTTP | A02 Cryptographic Failures | Medium | |
-| Session token / credential in URL | A07 Identification & Authentication Failures | Medium | |
-| Mixed content (HTTP sub-resource on HTTPS page) | A02 Cryptographic Failures | Medium | `src="http://…"` |
-| Directory listing enabled | A05 Security Misconfiguration | Medium | autoindex pages |
-| Technology fingerprint via cookie name | A06 Vulnerable & Outdated Components | Info | `PHPSESSID`, `JSESSIONID`, … |
-| Secret / sensitive data in body | A02 Cryptographic Failures | High / Low | private keys, AWS/Slack keys = High; Google API keys and JWTs = Low (Google keys are often public by design, e.g. Firebase) |
+The OWASP column shows the 2025 code, with the 2021 code in brackets. The ID is the name the startup banner
+lists.
 
-### Active check (audit only)
+| Check | ID | OWASP 2025 (2021) | Typical severity | Notes |
+|---|---|---|---|---|
+| Missing CSP / `X-Content-Type-Options` / clickjacking / `Referrer-Policy` / `Permissions-Policy` | `security-headers` | A02 Security Misconfiguration (A05) | Low / Info | HTML responses only |
+| HSTS missing, ignored (no valid `max-age`), disabled (`max-age=0`) or short `max-age` | `hsts` | A04 Cryptographic Failures (A02) | Low / Info | HTTPS responses |
+| Cookie without `Secure` | `cookie-security` | A04 Cryptographic Failures (A02) | Medium / Low | `Secure` checked on HTTPS |
+| Cookie without `HttpOnly` / `SameSite` | `cookie-security` | A02 Security Misconfiguration (A05) | Medium / Low | session-named cookies rated higher; CSRF token cookies (`XSRF-TOKEN`, `csrftoken`) skip the `HttpOnly` check because page script must read them |
+| CORS wildcard, `null`, or reflected origin | `cors` | A01 Broken Access Control (A01) | High / Medium / Low / Info | `null` + credentials = High; a reflected origin is a tentative lead, since passive traffic can't show whether untrusted origins are accepted |
+| Software/version disclosure (`Server`, `X-Powered-By`, `X-AspNet-Version`, …) | `version-disclosure` | A03 Software Supply Chain Failures (A06) | Low | |
+| Database error message in body | `error-messages` | A05 Injection (A03) | Medium | strong SQLi signal |
+| Stack trace / verbose error in body | `error-messages` | A10 Mishandling of Exceptional Conditions (A05) | Low (tentative) | |
+| Request parameter reflected in response | `reflected-input` | A05 Injection (A03) | Info (tentative) | XSS hunting aid, confirm manually |
+| Password field over cleartext HTTP | `password-over-http` | A04 Cryptographic Failures (A02) | Medium | |
+| Session token / credential in URL | `token-in-url` | A07 Authentication Failures (A07) | Medium | |
+| Mixed content (HTTP sub-resource on HTTPS page) | `mixed-content` | A04 Cryptographic Failures (A02) | Medium | `src="http://…"` |
+| Directory listing enabled | `directory-listing` | A02 Security Misconfiguration (A05) | Medium | autoindex pages |
+| Technology fingerprint via cookie name | `tech-fingerprint-cookie` | A03 Software Supply Chain Failures (A06) | Info | `PHPSESSID`, `JSESSIONID`, … |
+| Secret / sensitive data in body | `sensitive-data` | A04 Cryptographic Failures (A02) | High / Low | private keys, AWS/Slack keys = High; Google API keys and JWTs = Low (Google keys are often public by design, e.g. Firebase) |
 
-| Check | OWASP category | Severity | Notes |
-|---|---|---|---|
-| Reflected XSS probe | A03 Injection | High | injects a benign unique marker + `<"'>` and flags when `<` is reflected **unencoded** in an HTML response |
+### Active check (Burp Pro audits only)
 
-> The active check runs **only during a Burp audit** — passive browsing never triggers it. It sends one
-> extra request per insertion point containing a harmless marker; it does **not** inject working script.
-> Use active audits only against targets you are authorized to test.
+| Check | ID | OWASP 2025 (2021) | Severity | Notes |
+|---|---|---|---|---|
+| Reflected XSS probe | `reflected-xss` | A05 Injection (A03) | High | injects a benign unique marker + `<"'>` and flags when `<` is reflected **unencoded** in an HTML response |
 
-Every issue carries OWASP-labelled detail, remediation guidance, and highlighted evidence (request/response markers).
+> The active check runs **only during a Burp audit**, so passive browsing never triggers it. It needs Burp
+> Pro's scanner, so Burp Community doesn't have it. It sends one extra request per insertion point containing
+> a harmless marker; it does **not** inject working script. Use active audits only against targets you are
+> authorized to test.
+
+Each finding comes with detail, remediation guidance, and the request and response it was seen in, with the
+evidence highlighted.
+
+### OWASP Top 10 edition
+
+Findings are labelled with the OWASP Top 10:2025 codes by default. To use the 2021 codes, choose
+**OWASP Top 10:2021** in the drop-down at the top of the **OWASP Top 10** tab. The choice is saved in Burp's
+user preferences, so it applies to every project and survives a restart.
+
+Switching relabels the dashboard list, its summary and later exports straight away, and new Burp issues get
+the new codes. Issues already in Burp's Issues list keep the code they were created with, because extensions
+can't rename them.
+
+| Kind of finding | OWASP Top 10:2025 | OWASP Top 10:2021 |
+|---|---|---|
+| Access control (CORS) | A01 Broken Access Control | A01 Broken Access Control |
+| Misconfiguration (headers, cookie flags, directory listing) | A02 Security Misconfiguration | A05 Security Misconfiguration |
+| Outdated components (version banners, framework cookies) | A03 Software Supply Chain Failures | A06 Vulnerable and Outdated Components |
+| Cryptography and transport (HSTS, `Secure` cookies, cleartext passwords, mixed content, exposed secrets) | A04 Cryptographic Failures | A02 Cryptographic Failures |
+| Injection (SQL errors, reflected input, XSS probe) | A05 Injection | A03 Injection |
+| Session tokens in URLs | A07 Authentication Failures | A07 Identification and Authentication Failures |
+| Stack traces and verbose errors | A10 Mishandling of Exceptional Conditions | A05 Security Misconfiguration |
+
+Stack traces move because the 2025 edition added
+[A10 Mishandling of Exceptional Conditions](https://top10.owasp.org/2025/A10_2025-Mishandling_of_Exceptional_Conditions/),
+which includes CWE-209 (error messages containing sensitive information). In 2021 they counted as
+Security Misconfiguration.
 
 ## Requirements
 
-- **Burp Suite Professional 2023.10 or later** (the Scanner runs passive checks; Community has no automated
-  scanning). On Burp 2025.6+ the checks register through the current scan check API
-  (`PassiveScanCheck` / `ActiveScanCheck`); on older versions they fall back to the older `ScanCheck` API.
-  The startup banner's `Scanner API:` line shows which one is in use.
+- **Burp Suite Professional or Community Edition, 2023.10 or later.**
+  - **Professional:** the checks run inside Burp Scanner, so findings go to the Issues list as well as the
+    dashboard, and the active reflected-XSS check is available. On Burp 2025.6+ the checks register through
+    the current scan check API (`PassiveScanCheck` / `ActiveScanCheck`); on older versions they fall back to
+    the older `ScanCheck` API. The startup banner's `Scanner API:` line shows which one is in use.
+  - **Community:** Burp Community has no scanner, so the extension runs the passive checks itself on the
+    responses to Proxy and Repeater requests. Findings appear in the dashboard only, because Community has no
+    Issues list, and the active check isn't available.
 - **JDK 17** or newer to build. The build targets Java 17 bytecode, the same level as the Montoya API jar;
   Burp runs extensions on its own Java 21+ runtime, which loads it.
 
 ## Build
 
-Using the Gradle wrapper (recommended — matches PortSwigger's current template):
+Using the Gradle wrapper (recommended, matches PortSwigger's current template):
 
 ```bash
 ./gradlew jar
@@ -65,8 +101,8 @@ The extension jar is written to:
 build/libs/owasp-top10-helper.jar
 ```
 
-The Montoya API is a `compileOnly` dependency (Burp provides it at runtime), so it is **not** bundled —
-the jar contains only this extension's classes.
+The Montoya API is a `compileOnly` dependency (Burp provides it at runtime), so it is **not** bundled.
+The jar contains only this extension's classes.
 
 > A prebuilt jar is also included at `dist/owasp-top10-helper.jar` for convenience.
 
@@ -74,10 +110,14 @@ the jar contains only this extension's classes.
 
 1. **Extensions → Installed → Add**.
 2. Extension type: **Java**.
-3. Select the built jar (`build/libs/owasp-top10-helper.jar`).
-4. Check the **Output** tab for the startup banner (it prints the detected edition and the registered checks).
+3. Select the jar: the prebuilt `dist/owasp-top10-helper.jar`, or your own build in `build/libs/`.
+4. Check the **Output** tab for the startup banner. It prints the Burp edition, how the checks run, the OWASP
+   edition in use, and the registered checks.
 
-Then:
+To upgrade from an older version, select **OWASP Top 10 Helper** in **Extensions → Installed**, click
+**Remove**, then add the new jar.
+
+Then, in **Burp Pro**:
 
 - **Scan → Passive audit** must be enabled.
 - Add your target to **Target → Scope** so Burp audits it.
@@ -85,6 +125,16 @@ Then:
   the **OWASP Top 10** tab.
 - To exercise the **active** reflected-XSS check, run an **active audit** (right-click a request → *Scan*, or
   *Do active scan*) against an authorized target.
+
+In **Burp Community**:
+
+- Browse the application through Burp's proxy, or send requests from Repeater. Findings appear in the
+  **OWASP Top 10** tab as the responses arrive.
+- Only Proxy and Repeater traffic is checked. Other tools, such as Intruder, and requests made by other
+  extensions are skipped, so attack traffic doesn't flood the list.
+- The checks run on two background threads, so they don't slow down browsing. If more than 64 MB of responses
+  is waiting to be checked, for example during a burst of large downloads, new responses are skipped and the
+  extension's **Output** tab says how many.
 
 ### Troubleshooting loading
 
@@ -99,8 +149,24 @@ Then:
 The **OWASP Top 10** tab lists findings live, with a summary of counts per OWASP category. Site-wide findings
 (headers, cookies, HSTS, CORS, version banners) are listed once per host + category + issue. Findings that
 belong to one page (XSS, SQL errors, reflected input, secrets, directory listings, mixed content, password
-forms) are listed once per URL path, so the same bug on `/search` and `/profile` shows as two rows. Select a
-row to read the full detail, remediation, and background. **Clear** resets the view.
+forms) are listed once per URL path, so the same bug on `/search` and `/profile` shows as two rows.
+
+Select a row to see it in the tabs below the list:
+
+- **Advisory**: the issue detail, remediation and background.
+- **Request** and **Response**: the messages behind the finding, in Burp's own read-only viewers, with the text
+  the finding points at highlighted (for example the `Access-Control-Allow-Origin` header or the SQL error
+  message). Findings about something missing, such as a header, have nothing to highlight. The messages are
+  kept in Burp's temporary files rather than in memory.
+
+Right-click a row for:
+
+- **Send to Repeater**: opens the request in a new Repeater tab named after the finding.
+- **Copy URL**: copies the row's URL to the clipboard.
+
+The toolbar has the OWASP edition drop-down (see [OWASP Top 10 edition](#owasp-top-10-edition)), the two scope
+filter buttons described below, **Export...** (see [Exporting a report](#exporting-a-report)), and **Clear**,
+which empties the list.
 
 Two buttons filter the list by Burp's target scope:
 
@@ -113,29 +179,59 @@ The list updates as soon as you change the scope. If a finding listed once per h
 out-of-scope URL, such as the `http://` redirect of an in-scope `https://` site, the row switches to the
 next in-scope URL where the same finding turns up, so the filter doesn't hide it.
 
+## Exporting a report
+
+**Export...** saves the findings currently listed as an HTML, CSV or JSON file, so with **Show only in-scope**
+on, only in-scope findings are exported. Pick the type in the save dialog's file type list, or type a file
+name that ends in `.html`, `.csv` or `.json`.
+
+Reports list the findings by OWASP category, then by severity, host and URL, and use the codes of the edition
+selected in the drop-down.
+
+- **HTML**: a table of counts per category and severity, then each category's background followed by its
+  findings with detail and remediation. It opens in any browser.
+- **CSV**: one row per finding, with the columns `OWASP`, `OWASP category`, `Severity`, `Confidence`, `Issue`,
+  `Host`, `URL`, `First seen`, `Detail` and `Remediation`. Detail and remediation are plain text.
+- **JSON**: the same fields for each finding (`owasp`, `owaspCategory`, `severity`, `confidence`, `issue`,
+  `host`, `url`, `firstSeen`, `detail`, `remediation`), plus `tool`, `generated`, `owaspEdition`, `shown` and
+  `findingCount`. Times are ISO 8601 with the UTC offset.
+
+Reports never contain the raw requests or responses, so cookies and tokens from the traffic stay out of the
+file. Finding text can include values from the tested site, so the HTML report carries a
+Content-Security-Policy that blocks scripts, and CSV cells that start with `=`, `+`, `-`, `@`, a tab or a
+carriage return get a leading `'` so spreadsheets don't run them as formulas.
+
 ## Project layout
 
 ```
 src/main/java/com/owasphelper/
-├── OwaspTop10Extension.java        # BurpExtension entry point
+├── OwaspTop10Extension.java          # BurpExtension entry point
 ├── model/
-│   ├── OwaspCategory.java          # OWASP 2021 categories + background/remediation text
-│   └── OwaspFinding.java           # check result (builder)
+│   ├── OwaspCategory.java            # kinds of finding, their 2025 and 2021 codes, background/remediation text
+│   ├── OwaspEdition.java             # the OWASP Top 10 editions (2025, 2021)
+│   └── OwaspFinding.java             # check result (builder)
+├── settings/
+│   └── EditionSetting.java           # the chosen edition, saved in Burp's user preferences
 ├── scan/
-│   ├── Check.java                  # check interface
-│   ├── Checks.java                 # registry of all checks
-│   ├── CheckContext.java           # parsed request/response shared across checks
-│   ├── FindingListener.java        # bridge to the UI
-│   ├── OwaspPassiveScanCheck.java  # runs every check -> AuditIssues
-│   ├── ScanCheckRegistration.java  # picks the scanner API the running Burp has
-│   ├── ModernScanChecks.java       # Burp 2025.6+ PassiveScanCheck / ActiveScanCheck adapters
-│   ├── LegacyScanChecks.java       # older ScanCheck adapter for Burp before 2025.6
-│   └── checks/                     # one class per check
+│   ├── Check.java                    # check interface
+│   ├── Checks.java                   # registry of all checks
+│   ├── CheckContext.java             # parsed request/response shared across checks
+│   ├── FindingListener.java          # bridge to the UI
+│   ├── OwaspPassiveScanCheck.java    # runs every check -> AuditIssues + dashboard
+│   ├── CommunityTrafficScanner.java  # Burp Community: runs the checks on Proxy and Repeater traffic
+│   ├── ScanCheckRegistration.java    # picks the scanner API the running Burp has
+│   ├── ModernScanChecks.java         # Burp 2025.6+ PassiveScanCheck / ActiveScanCheck adapters
+│   ├── LegacyScanChecks.java         # older ScanCheck adapter for Burp before 2025.6
+│   └── checks/                       # one class per check
+├── report/
+│   ├── ReportFormat.java             # HTML, CSV, JSON
+│   ├── ReportEntry.java              # one exported dashboard row
+│   └── ReportWriter.java             # builds the report text
 ├── ui/
-│   └── DashboardTab.java           # Swing suite tab
+│   └── DashboardTab.java             # Swing suite tab: findings list, message viewers, menu, export
 └── util/
-    ├── Html.java                   # HTML escaping
-    └── Http.java                   # header lookup + marker helpers
+    ├── Html.java                     # HTML escaping + plain-text conversion
+    └── Http.java                     # header lookup + marker helpers
 src/main/resources/META-INF/services/burp.api.montoya.BurpExtension   # entry-point registration
 ```
 
@@ -145,10 +241,12 @@ src/main/resources/META-INF/services/burp.api.montoya.BurpExtension   # entry-po
 
    ```java
    public final class MyCheck implements Check {
-       public String id() { return "A0X-my-check"; }
+       public String id() { return "my-check"; }
        public List<OwaspFinding> run(CheckContext ctx) {
            List<OwaspFinding> findings = new ArrayList<>();
            // inspect ctx.responseHeaders / ctx.body / ctx.request ...
+           // findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "My issue")
+           //         .severity(AuditIssueSeverity.LOW).detail("<p>...</p>").build());
            return findings;
        }
    }
@@ -156,12 +254,15 @@ src/main/resources/META-INF/services/burp.api.montoya.BurpExtension   # entry-po
 
 2. Register it in `Checks.all()`.
 
+Pick the finding's category from `OwaspCategory`, and keep OWASP codes out of the issue name and detail. The
+dashboard, Burp issues and reports add the code for the edition the user selected.
+
 If a finding belongs to one page rather than the whole site, call `.endpointSpecific()` on its builder so the
 dashboard lists it per URL path.
 
 `CheckContext` gives you the pre-parsed request, response, headers, body, content-type flags, scheme, and
-host so individual checks stay small. Checks must be stateless and thread-safe (Burp calls them on scanner
-threads).
+host so individual checks stay small. Checks must be stateless and thread-safe: Burp Pro calls them on
+scanner threads, and in Burp Community they run on the extension's two worker threads.
 
 ## Optional: functional harness
 
@@ -188,7 +289,9 @@ java -cp "testout:out:lib/montoya-api-2026.7.jar" RunChecks
   reflected-CORS-origin and stack-trace findings are **tentative** and need manual confirmation.
 - Header/cookie findings are scoped to reduce noise (for example header checks run on HTML responses). Tune
   the checks in `scan/checks/` to fit your target.
-- This complements, and does not replace, Burp's native scanner — run both.
+- The dashboard list is kept in memory, so it starts empty after Burp restarts or the extension reloads.
+  Export a report to keep it. In Burp Pro the findings also stay in the project's Issues list.
+- In Burp Pro this complements, and does not replace, Burp's own scanner. Run both.
 
 ## License / attribution
 

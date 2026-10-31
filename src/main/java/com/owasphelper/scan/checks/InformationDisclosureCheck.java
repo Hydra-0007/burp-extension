@@ -13,7 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-/** A06: flags response headers that disclose software names and versions. */
+/** Supply chain (outdated components): flags response headers that disclose software names and versions. */
 public final class InformationDisclosureCheck implements Check {
 
     // X-Runtime is deliberately absent: Rails/Rack put the request duration there (e.g. "0.012345"),
@@ -24,7 +24,7 @@ public final class InformationDisclosureCheck implements Check {
 
     @Override
     public String id() {
-        return "A06-info-disclosure";
+        return "version-disclosure";
     }
 
     @Override
@@ -43,13 +43,13 @@ public final class InformationDisclosureCheck implements Check {
                 continue;
             }
 
-            findings.add(OwaspFinding.of(OwaspCategory.A06,
+            findings.add(OwaspFinding.of(OwaspCategory.SUPPLY_CHAIN_FAILURES,
                     "Software/version disclosure in " + header + " header")
                     .severity(AuditIssueSeverity.LOW)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>The <code>" + Html.escape(header) + "</code> response header discloses software "
                             + "details: <code>" + Html.escape(value) + "</code>. Version information helps attackers "
-                            + "match the target against known vulnerabilities (OWASP A06).</p>")
+                            + "match the target against known vulnerabilities.</p>")
                     .remediation("<p>Suppress or genericise the <code>" + Html.escape(header) + "</code> header so it "
                             + "does not reveal product names or versions.</p>")
                     .responseMarkers(Http.markersForIgnoreCase(ctx.responseString, header + ":", 3))

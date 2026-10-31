@@ -14,7 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-/** A02: checks that HTTPS responses enforce HTTP Strict Transport Security. */
+/** Cryptographic failures: checks that HTTPS responses enforce HTTP Strict Transport Security. */
 public final class StrictTransportSecurityCheck implements Check {
 
     private static final long MIN_RECOMMENDED_MAX_AGE = 86_400L;
@@ -28,7 +28,7 @@ public final class StrictTransportSecurityCheck implements Check {
 
     @Override
     public String id() {
-        return "A02-hsts";
+        return "hsts";
     }
 
     @Override
@@ -60,7 +60,7 @@ public final class StrictTransportSecurityCheck implements Check {
                     + "<code>Strict-Transport-Security</code>, which tells browsers to stop enforcing HTTPS for "
                     + "this host. " + NOT_ENFORCED_IMPACT + "</p>", markers));
         } else if (maxAge < MIN_RECOMMENDED_MAX_AGE) {
-            findings.add(OwaspFinding.of(OwaspCategory.A02, "HSTS max-age is too low")
+            findings.add(OwaspFinding.of(OwaspCategory.CRYPTOGRAPHIC_FAILURES, "HSTS max-age is too low")
                     .severity(AuditIssueSeverity.INFORMATION)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>The <code>Strict-Transport-Security</code> header is set but <code>max-age</code> is "
@@ -74,7 +74,7 @@ public final class StrictTransportSecurityCheck implements Check {
     }
 
     private static OwaspFinding notEnforced(String detail, List<Marker> markers) {
-        return OwaspFinding.of(OwaspCategory.A02, NOT_ENFORCED)
+        return OwaspFinding.of(OwaspCategory.CRYPTOGRAPHIC_FAILURES, NOT_ENFORCED)
                 .severity(AuditIssueSeverity.LOW)
                 .confidence(AuditIssueConfidence.FIRM)
                 .detail(detail)

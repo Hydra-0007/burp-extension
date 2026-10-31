@@ -14,7 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-/** A02 / A05: inspects Set-Cookie attributes (Secure, HttpOnly, SameSite). */
+/** Cryptographic failures and security misconfiguration: inspects Set-Cookie attributes (Secure, HttpOnly, SameSite). */
 public final class CookieSecurityCheck implements Check {
 
     @Override
@@ -58,7 +58,7 @@ public final class CookieSecurityCheck implements Check {
             String safeName = Html.escape(cookieName);
 
             if (ctx.https && !secure) {
-                findings.add(OwaspFinding.of(OwaspCategory.A02, "Cookie without Secure flag: " + cookieName)
+                findings.add(OwaspFinding.of(OwaspCategory.CRYPTOGRAPHIC_FAILURES, "Cookie without Secure flag: " + cookieName)
                         .severity(sessionish ? AuditIssueSeverity.MEDIUM : AuditIssueSeverity.LOW)
                         .confidence(AuditIssueConfidence.FIRM)
                         .detail("<p>The cookie <code>" + safeName + "</code> is set over HTTPS without the "
@@ -73,7 +73,7 @@ public final class CookieSecurityCheck implements Check {
             // readable by page script, and HttpOnly would add nothing: script that could read the token
             // could already send forged requests itself.
             if (!httpOnly && !csrfToken) {
-                findings.add(OwaspFinding.of(OwaspCategory.A05, "Cookie without HttpOnly flag: " + cookieName)
+                findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Cookie without HttpOnly flag: " + cookieName)
                         .severity(sessionish ? AuditIssueSeverity.MEDIUM : AuditIssueSeverity.LOW)
                         .confidence(AuditIssueConfidence.FIRM)
                         .detail("<p>The cookie <code>" + safeName + "</code> does not set <code>HttpOnly</code>, so it "
@@ -85,7 +85,7 @@ public final class CookieSecurityCheck implements Check {
             }
 
             if (!sameSite) {
-                findings.add(OwaspFinding.of(OwaspCategory.A05, "Cookie without SameSite attribute: " + cookieName)
+                findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Cookie without SameSite attribute: " + cookieName)
                         .severity(AuditIssueSeverity.LOW)
                         .confidence(AuditIssueConfidence.FIRM)
                         .detail("<p>The cookie <code>" + safeName + "</code> does not set a <code>SameSite</code> "
