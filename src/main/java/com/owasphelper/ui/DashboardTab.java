@@ -1,102 +1,142 @@
 package com.owasphelper.ui;
 
+import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.core.ByteArray;
+import burp.api.montoya.core.Marker;
+import burp.api.montoya.core.Range;
+import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.http.message.responses.HttpResponse;
 import burp.api.montoya.scope.Scope;
+import burp.api.montoya.ui.editor.EditorOptions;
+import burp.api.montoya.ui.editor.HttpRequestEditor;
+import burp.api.montoya.ui.editor.HttpResponseEditor;
+import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
+import com.owasphelper.report.ReportEntry;
+import com.owasphelper.report.ReportFormat;
+import com.owasphelper.report.ReportWriter;
 import com.owasphelper.scan.FindingListener;
+import com.owasphelper.settings.EditionSetting;
 import com.owasphelper.util.Html;
 
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.ButtonGroup;
 import javax.swing.JButton;
+import javax.swing.JComboBox;
 import javax.swing.JEditorPane;
+import javax.swing.JFileChooser;
 import javax.swing.JLabel;
+import javax.swing.JMenuItem;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JPopupMenu;
 import javax.swing.JScrollPane;
 import javax.swing.JSplitPane;
+import javax.swing.JTabbedPane;
 import javax.swing.JTable;
 import javax.swing.JToggleButton;
 import javax.swing.ListSelectionModel;
 import javax.swing.RowFilter;
 import javax.swing.SwingUtilities;
+import javax.swing.SwingWorker;
+import javax.swing.event.PopupMenuEvent;
+import javax.swing.event.PopupMenuListener;
+import javax.swing.filechooser.FileFilter;
+import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.TableRowSorter;
 import java.awt.BorderLayout;
 import java.awt.Component;
-import java.time.LocalTime;
+import java.awt.HeadlessException;
+import java.awt.Point;
+import java.awt.Toolkit;
+import java.awt.datatransfer.StringSelection;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.function.Supplier;
 
 /**
  * Suite tab that lists findings live, grouped for a quick OWASP overview.
  * Site-wide findings are de-duplicated per host + category + issue name to keep the view readable;
  * endpoint-specific findings (see {@link OwaspFinding#endpointSpecific()}) per URL path instead, so
  * the same bug on two pages is listed twice.
- * The "Show only in-scope" and "Show all websites" buttons filter the list by Burp's target scope,
- * and the filtered list follows scope changes.
- * All model mutations happen on the Swing event dispatch thread.
+ *
+ * <p>The tab shows each finding's advisory, request and response, and can send the request to
+ * Repeater. Toolbar controls pick the OWASP Top 10 edition, filter the list by Burp's target scope,
+ * and export the listed findings as a report.</p>
+ *
+ * <p>All model mutations happen on the Swing event dispatch thread (EDT).</p>
  */
 public final class DashboardTab implements FindingListener {
 
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
-    private static final String NO_FINDINGS =
-            "No findings yet. Browse the target through Burp with passive audit enabled.";
+    private static final String NO_FINDINGS = "No findings yet. Browse the target through Burp.";
     private static final String SELECT_PROMPT = "<p>Select a finding to see details.</p>";
+    private static final String EXPORT_TITLE = "Export findings";
+    private static final int REPEATER_TAB_NAME_LIMIT = 40;
 
+    private final MontoyaApi api;
     private final Scope scope;
+    private final EditionSetting edition;
     private final JPanel root;
-    private final FindingTableModel model = new FindingTableModel();
-    private final TableRowSorter<FindingTableModel> sorter = new TableRowSorter<>(model);
-    private final RowFilter<FindingTableModel, Integer> inScopeFilter = new RowFilter<>() {
-        @Override
-        public boolean include(Entry<? extends FindingTableModel, ? extends Integer> entry) {
-            Row row = model.rowAt(entry.getIdentifier());
-            return row != null && inScope(row);
-        }
-    };
+    private final FindingTableModel model;
+    private final TableRowSorter<FindingTableModel> sorter;
+    private final RowFilter<FindingTableModel, Integer> inScopeFilter;
     private final JTable table;
-    private final JEditorPane details;
+    private final JEditorPane advisory;
+    private final HttpRequestEditor requestViewer;
+    private final HttpResponseEditor responseViewer;
+    private final HttpRequest emptyRequest;
+    private final HttpResponse emptyResponse;
     private final JLabel summary;
+    private final JMenuItem sendToRepeater = new JMenuItem("Send to Repeater");
+    private final JMenuItem copyUrl = new JMenuItem("Copy URL");
     private final Map<String, Row> rowsByKey = new HashMap<>();
+    /** Rows whose first sighting has been copied to disk. Updated by the scanner threads, so concurrent. */
+    private final Set<String> keysWithStoredEvidence = ConcurrentHashMap.newKeySet();
     private boolean inScopeOnly;
+    /** The row the open right-click menu acts on. */
+    private Row menuRow;
 
-    /** @param scope Burp's target scope, used by the "Show only in-scope" filter */
-    public DashboardTab(Scope scope) {
-        this.scope = Objects.requireNonNull(scope, "scope");
+    /**
+     * @param api     Burp's API, for the target scope, message viewers, Repeater and dialog parent
+     * @param edition the OWASP Top 10 edition to label findings with
+     */
+    public DashboardTab(MontoyaApi api, EditionSetting edition) {
+        this.api = Objects.requireNonNull(api, "api");
+        this.scope = api.scope();
+        this.edition = Objects.requireNonNull(edition, "edition");
+        this.model = new FindingTableModel(edition);
+        this.sorter = new TableRowSorter<>(model);
+        this.inScopeFilter = new RowFilter<>() {
+            @Override
+            public boolean include(Entry<? extends FindingTableModel, ? extends Integer> entry) {
+                Row row = model.rowAt(entry.getIdentifier());
+                return row != null && inScope(row);
+            }
+        };
+
         root = new JPanel(new BorderLayout(8, 8));
         root.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
-
         summary = new JLabel(NO_FINDINGS);
-
-        JToggleButton inScopeButton = new JToggleButton("Show only in-scope");
-        inScopeButton.setToolTipText("List only findings for URLs in Burp's target scope");
-        inScopeButton.addActionListener(e -> setInScopeOnly(true));
-        JToggleButton allButton = new JToggleButton("Show all websites", true);
-        allButton.setToolTipText("List findings for every website that passed through Burp");
-        allButton.addActionListener(e -> setInScopeOnly(false));
-        ButtonGroup filterButtons = new ButtonGroup(); // exactly one of the two is always selected
-        filterButtons.add(inScopeButton);
-        filterButtons.add(allButton);
-
-        JButton clear = new JButton("Clear");
-        clear.addActionListener(e -> clear());
-
-        Box buttons = Box.createHorizontalBox();
-        buttons.add(inScopeButton);
-        buttons.add(Box.createHorizontalStrut(6));
-        buttons.add(allButton);
-        buttons.add(Box.createHorizontalStrut(12));
-        buttons.add(clear);
-
-        JPanel top = new JPanel(new BorderLayout(8, 0));
-        top.add(summary, BorderLayout.CENTER);
-        top.add(buttons, BorderLayout.EAST);
-        root.add(top, BorderLayout.NORTH);
+        root.add(toolbar(), BorderLayout.NORTH);
 
         table = new JTable(model);
         table.setRowSorter(sorter);
@@ -106,15 +146,24 @@ public final class DashboardTab implements FindingListener {
                 showDetails();
             }
         });
+        table.setComponentPopupMenu(rowMenu());
 
-        details = new JEditorPane();
-        details.setEditable(false);
-        details.setContentType("text/html");
-        details.setText(wrapHtml(SELECT_PROMPT));
+        advisory = new JEditorPane();
+        advisory.setEditable(false);
+        advisory.setContentType("text/html");
+        advisory.setText(wrapHtml(SELECT_PROMPT));
+        requestViewer = api.userInterface().createHttpRequestEditor(EditorOptions.READ_ONLY);
+        responseViewer = api.userInterface().createHttpResponseEditor(EditorOptions.READ_ONLY);
+        emptyRequest = HttpRequest.httpRequest("");
+        emptyResponse = HttpResponse.httpResponse("");
 
-        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT,
-                new JScrollPane(table), new JScrollPane(details));
-        split.setResizeWeight(0.6);
+        JTabbedPane detailTabs = new JTabbedPane();
+        detailTabs.addTab("Advisory", new JScrollPane(advisory));
+        detailTabs.addTab("Request", requestViewer.uiComponent());
+        detailTabs.addTab("Response", responseViewer.uiComponent());
+
+        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(table), detailTabs);
+        split.setResizeWeight(0.5);
         root.add(split, BorderLayout.CENTER);
 
         // Burp calls this when the user, or an extension, edits the target scope.
@@ -126,26 +175,115 @@ public final class DashboardTab implements FindingListener {
         return root;
     }
 
+    // ---- building the UI ----
+
+    private JPanel toolbar() {
+        JComboBox<OwaspEdition> editionBox = new JComboBox<>(OwaspEdition.values());
+        editionBox.setSelectedItem(edition.get());
+        editionBox.setToolTipText("OWASP Top 10 edition used to label findings here and in new Burp issues");
+        editionBox.addActionListener(e -> changeEdition((OwaspEdition) editionBox.getSelectedItem()));
+        editionBox.setMaximumSize(editionBox.getPreferredSize());
+
+        JToggleButton inScopeButton = new JToggleButton("Show only in-scope");
+        inScopeButton.setToolTipText("List only findings for URLs in Burp's target scope");
+        inScopeButton.addActionListener(e -> setInScopeOnly(true));
+        JToggleButton allButton = new JToggleButton("Show all websites", true);
+        allButton.setToolTipText("List findings for every website that passed through Burp");
+        allButton.addActionListener(e -> setInScopeOnly(false));
+        ButtonGroup filterButtons = new ButtonGroup(); // exactly one of the two is always selected
+        filterButtons.add(inScopeButton);
+        filterButtons.add(allButton);
+
+        JButton export = new JButton("Export...");
+        export.setToolTipText("Save the listed findings as an HTML, CSV or JSON report");
+        export.addActionListener(e -> export());
+        JButton clear = new JButton("Clear");
+        clear.addActionListener(e -> clear());
+
+        Box buttons = Box.createHorizontalBox();
+        buttons.add(editionBox);
+        buttons.add(Box.createHorizontalStrut(12));
+        buttons.add(inScopeButton);
+        buttons.add(Box.createHorizontalStrut(6));
+        buttons.add(allButton);
+        buttons.add(Box.createHorizontalStrut(12));
+        buttons.add(export);
+        buttons.add(Box.createHorizontalStrut(6));
+        buttons.add(clear);
+
+        JPanel top = new JPanel(new BorderLayout(8, 0));
+        top.add(summary, BorderLayout.CENTER);
+        top.add(buttons, BorderLayout.EAST);
+        return top;
+    }
+
+    private JPopupMenu rowMenu() {
+        JPopupMenu menu = new JPopupMenu();
+        sendToRepeater.addActionListener(e -> sendToRepeater(menuRow));
+        copyUrl.addActionListener(e -> copyUrl(menuRow));
+        menu.add(sendToRepeater);
+        menu.add(copyUrl);
+        menu.addPopupMenuListener(new PopupMenuListener() {
+            @Override
+            public void popupMenuWillBecomeVisible(PopupMenuEvent e) {
+                Point mouse = table.getMousePosition();
+                if (mouse == null) {
+                    menuRow = selectedRow(); // opened from the keyboard
+                } else {
+                    int viewRow = table.rowAtPoint(mouse);
+                    if (viewRow >= 0) {
+                        table.setRowSelectionInterval(viewRow, viewRow);
+                    }
+                    menuRow = viewRow >= 0 ? selectedRow() : null;
+                }
+                sendToRepeater.setEnabled(menuRow != null && menuRow.evidence != null);
+                copyUrl.setEnabled(menuRow != null && !menuRow.url.isEmpty());
+            }
+
+            @Override
+            public void popupMenuWillBecomeInvisible(PopupMenuEvent e) {
+                // nothing to do; menuRow stays set until the chosen item runs
+            }
+
+            @Override
+            public void popupMenuCanceled(PopupMenuEvent e) {
+                menuRow = null;
+            }
+        });
+        return menu;
+    }
+
+    // ---- findings ----
+
     @Override
-    public void onFinding(OwaspFinding finding, String host, String url) {
+    public void onFinding(OwaspFinding finding, String host, String url, HttpRequestResponse evidence) {
         final String safeHost = host == null ? "" : host;
         final String safeUrl = url == null ? "" : url;
         final String place = finding.endpointSpecific() ? withoutQuery(safeUrl) : "";
-        final String key = safeHost + "|" + place + "|" + finding.category().code() + "|" + finding.name();
+        final String key = safeHost + "|" + place + "|" + finding.category().name() + "|" + finding.name();
+        // PortSwigger asks extensions to keep long-lived messages in temp files, not memory. Only a row's
+        // first sighting needs a copy; later sightings are nearly always duplicates and are dropped.
+        // This runs on the scanner's thread, which keeps the disk write off the EDT.
+        final HttpRequestResponse kept =
+                evidence != null && keysWithStoredEvidence.add(key) ? storedOnDisk(evidence) : evidence;
+        final OffsetDateTime seen = OffsetDateTime.now();
         SwingUtilities.invokeLater(() -> {
             Row existing = rowsByKey.get(key);
             if (existing == null) {
-                Row row = new Row(LocalTime.now().format(TIME_FMT), finding, safeHost, safeUrl);
+                Row row = new Row(seen, finding, safeHost, safeUrl, kept);
                 rowsByKey.put(key, row);
                 model.add(row);
                 updateSummary();
             } else if (!existing.url.equals(safeUrl) && !inScope(existing) && isInScope(safeUrl)) {
                 // The row was first seen on an out-of-scope URL (for example the http:// redirect of an
-                // in-scope https:// site) and now turns up on an in-scope one. Show that URL instead, so
-                // "Show only in-scope" doesn't hide an issue that affects in-scope pages.
+                // in-scope https:// site) and now turns up on an in-scope one. Show that sighting instead,
+                // so "Show only in-scope" doesn't hide an issue that affects in-scope pages.
+                existing.finding = finding;
                 existing.url = safeUrl;
+                existing.evidence = kept;
                 existing.inScope = Boolean.TRUE;
-                fireRowChanged(existing);
+                int index = model.indexOf(existing);
+                fireRowsChanged(index, index);
                 refilter();
                 if (selectedRow() == existing) {
                     showDetails();
@@ -154,21 +292,50 @@ public final class DashboardTab implements FindingListener {
         });
     }
 
+    private static HttpRequestResponse storedOnDisk(HttpRequestResponse evidence) {
+        try {
+            HttpRequestResponse copy = evidence.copyToTempFile();
+            return copy != null ? copy : evidence;
+        } catch (RuntimeException e) {
+            return evidence; // for example no space for temp files: keep it in memory instead
+        }
+    }
+
     /**
-     * Tells the table that a row's URL changed. JTable saves a copy of the selection before every model
-     * event. After a row update that doesn't re-sort the table, it never uses or discards that copy, so
-     * the next sort or filter change restores the outdated copy and can leave the wrong row selected,
-     * with the details pane still showing a hidden finding. Updates never move rows here, so there is
-     * nothing to restore: skip the copy.
+     * Tells the table that rows changed. JTable saves a copy of the selection before every model event.
+     * After a row update that doesn't re-sort the table, it never uses or discards that copy, so the
+     * next sort or filter change restores the outdated copy and can leave the wrong row selected, with
+     * the details still showing a hidden finding. Updates never move rows here, so there is nothing to
+     * restore: skip the copy.
      */
-    private void fireRowChanged(Row row) {
+    private void fireRowsChanged(int first, int last) {
+        if (first < 0 || last < first) {
+            return;
+        }
         table.setUpdateSelectionOnSort(false);
         try {
-            model.rowChanged(row);
+            model.fireTableRowsUpdated(first, last);
         } finally {
             table.setUpdateSelectionOnSort(true);
         }
     }
+
+    // ---- OWASP edition ----
+
+    private void changeEdition(OwaspEdition chosen) {
+        if (chosen == null || chosen == edition.get()) {
+            return;
+        }
+        edition.set(chosen);
+        fireRowsChanged(0, model.getRowCount() - 1);
+        sorter.sort(); // the list may be sorted by the OWASP column
+        updateSummary();
+        if (selectedRow() != null) {
+            showDetails();
+        }
+    }
+
+    // ---- scope filter ----
 
     private void setInScopeOnly(boolean enabled) {
         if (inScopeOnly == enabled) {
@@ -216,11 +383,14 @@ public final class DashboardTab implements FindingListener {
     private void clear() {
         SwingUtilities.invokeLater(() -> {
             rowsByKey.clear();
+            keysWithStoredEvidence.clear();
             model.clear();
-            details.setText(wrapHtml(SELECT_PROMPT));
+            showDetails();
             updateSummary();
         });
     }
+
+    // ---- details, Repeater and clipboard ----
 
     private Row selectedRow() {
         int viewRow = table.getSelectedRow();
@@ -231,12 +401,13 @@ public final class DashboardTab implements FindingListener {
         Row r = selectedRow();
         if (r == null) {
             // Nothing selected, for example because "Show only in-scope" just hid the selected finding.
-            details.setText(wrapHtml(SELECT_PROMPT));
+            advisory.setText(wrapHtml(SELECT_PROMPT));
+            showMessages(null, null);
             return;
         }
         OwaspFinding f = r.finding;
         String html = "<h2>" + Html.escape(f.name()) + "</h2>"
-                + "<p><b>OWASP category:</b> " + Html.escape(f.category().label()) + "</p>"
+                + "<p><b>OWASP category:</b> " + Html.escape(f.category().label(edition.get())) + "</p>"
                 + "<p><b>Severity:</b> " + f.severity().name()
                 + " &nbsp; <b>Confidence:</b> " + f.confidence().name() + "</p>"
                 + "<p><b>Host:</b> " + Html.escape(r.host) + "<br>"
@@ -244,9 +415,146 @@ public final class DashboardTab implements FindingListener {
                 + "<h3>Issue detail</h3>" + f.detail()
                 + "<h3>Remediation</h3>" + f.remediation()
                 + "<h3>Background</h3>" + f.category().background();
-        details.setText(wrapHtml(html));
-        details.setCaretPosition(0);
+        advisory.setText(wrapHtml(html));
+        advisory.setCaretPosition(0);
+        showMessages(r.evidence, f);
     }
+
+    /** Shows the evidence in the Request and Response tabs, highlighting what the finding points at. */
+    private void showMessages(HttpRequestResponse evidence, OwaspFinding f) {
+        HttpRequest request = evidence == null ? null : evidence.request();
+        HttpResponse response = evidence == null ? null : evidence.response();
+        requestViewer.setRequest(request == null ? emptyRequest : request);
+        responseViewer.setResponse(response == null ? emptyResponse : response);
+        requestViewer.setSearchExpression(
+                request == null ? "" : markedText(request.toByteArray(), f.requestMarkers()));
+        responseViewer.setSearchExpression(
+                response == null ? "" : markedText(response.toByteArray(), f.responseMarkers()));
+    }
+
+    /** The text the first marker covers, so the viewer can highlight it; "" if there is no marker. */
+    static String markedText(ByteArray message, List<Marker> markers) {
+        if (message == null || markers == null || markers.isEmpty()) {
+            return "";
+        }
+        Range range = markers.get(0).range();
+        int start = range.startIndexInclusive();
+        int end = Math.min(range.endIndexExclusive(), message.length());
+        return start >= 0 && start < end ? message.subArray(start, end).toString() : "";
+    }
+
+    private void sendToRepeater(Row row) {
+        if (row == null || row.evidence == null) {
+            return;
+        }
+        String name = row.finding.name();
+        if (name.length() > REPEATER_TAB_NAME_LIMIT) {
+            name = name.substring(0, REPEATER_TAB_NAME_LIMIT - 3) + "...";
+        }
+        api.repeater().sendToRepeater(row.evidence.request(), name);
+    }
+
+    private void copyUrl(Row row) {
+        if (row == null) {
+            return;
+        }
+        try {
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(row.url), null);
+        } catch (IllegalStateException | HeadlessException e) {
+            // the clipboard is busy or unavailable; nothing useful to do
+        }
+    }
+
+    // ---- export ----
+
+    private void export() {
+        List<ReportEntry> entries = listedEntries();
+        Component parent = dialogParent();
+        if (entries.isEmpty()) {
+            JOptionPane.showMessageDialog(parent, "There are no findings to export.", EXPORT_TITLE,
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle("Export OWASP Top 10 findings");
+        chooser.setAcceptAllFileFilterUsed(false);
+        Map<FileFilter, ReportFormat> formats = new LinkedHashMap<>();
+        for (ReportFormat f : ReportFormat.values()) {
+            FileNameExtensionFilter filter =
+                    new FileNameExtensionFilter(f.description() + " (*." + f.extension() + ")", f.extension());
+            formats.put(filter, f);
+            chooser.addChoosableFileFilter(filter);
+        }
+        chooser.setFileFilter(formats.keySet().iterator().next());
+        // No extension yet: the chosen file type adds one, unless the user types their own.
+        chooser.setSelectedFile(new File("owasp-top10-findings-" + LocalDate.now()));
+        if (chooser.showSaveDialog(parent) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        File file = chooser.getSelectedFile();
+        ReportFormat format = ReportFormat.forFileName(file.getName());
+        if (format == null) {
+            format = formats.getOrDefault(chooser.getFileFilter(), ReportFormat.HTML);
+            file = new File(file.getPath() + "." + format.extension());
+        }
+        if (file.exists() && JOptionPane.showConfirmDialog(parent, file.getName() + " already exists. Replace it?",
+                EXPORT_TITLE, JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION) {
+            return;
+        }
+        writeReport(file, format, entries, edition.get(), inScopeOnly ? "In-scope findings only" : "All websites",
+                parent);
+    }
+
+    /** Writes the report on a background thread, so a slow disk can't freeze Burp. */
+    private static void writeReport(File file, ReportFormat format, List<ReportEntry> entries, OwaspEdition labels,
+                                    String shown, Component parent) {
+        new SwingWorker<Void, Void>() {
+            @Override
+            protected Void doInBackground() throws IOException {
+                String report = ReportWriter.write(format, entries, labels, shown, OffsetDateTime.now());
+                Files.writeString(file.toPath(), report, StandardCharsets.UTF_8);
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    get();
+                    JOptionPane.showMessageDialog(parent, "Exported " + entries.size()
+                                    + (entries.size() == 1 ? " finding to " : " findings to ") + file.getPath(),
+                            EXPORT_TITLE, JOptionPane.INFORMATION_MESSAGE);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (ExecutionException e) {
+                    JOptionPane.showMessageDialog(parent, "Could not export the findings: " + e.getCause().getMessage(),
+                            EXPORT_TITLE, JOptionPane.ERROR_MESSAGE);
+                }
+            }
+        }.execute();
+    }
+
+    /** The findings currently listed, in the table's order, so an export matches what the user sees. */
+    private List<ReportEntry> listedEntries() {
+        List<ReportEntry> entries = new ArrayList<>();
+        for (int i = 0; i < table.getRowCount(); i++) {
+            Row r = model.rowAt(table.convertRowIndexToModel(i));
+            if (r != null) {
+                entries.add(new ReportEntry(r.finding, r.host, r.url, r.firstSeen));
+            }
+        }
+        return entries;
+    }
+
+    /** Burp's main window, so dialogs open on the right monitor. */
+    private Component dialogParent() {
+        try {
+            return api.userInterface().swingUtils().suiteFrame();
+        } catch (RuntimeException e) {
+            return root;
+        }
+    }
+
+    // ---- summary ----
 
     /** Summarises the rows currently shown, so the counts always match the table. */
     private void updateSummary() {
@@ -267,11 +575,12 @@ public final class DashboardTab implements FindingListener {
             sb.append("Total findings: ").append(total);
         }
 
+        OwaspEdition labels = edition.get();
         Map<String, Integer> byCategory = new TreeMap<>();
         for (int i = 0; i < shown; i++) {
             Row r = model.rowAt(sorter.convertRowIndexToModel(i));
             if (r != null) {
-                byCategory.merge(r.finding.category().code(), 1, Integer::sum);
+                byCategory.merge(r.finding.category().code(labels), 1, Integer::sum);
             }
         }
         sb.append("   |   ");
@@ -303,19 +612,22 @@ public final class DashboardTab implements FindingListener {
     }
 
     private static final class Row {
-        final String time;
-        final OwaspFinding finding;
+        final OffsetDateTime firstSeen;
         final String host;
-        /** Where the finding was seen. May switch to an in-scope URL, see {@link #onFinding}. */
+        /** The sighting the row shows. These can switch to an in-scope sighting, see {@link #onFinding}. */
+        OwaspFinding finding;
         String url;
+        /** The request and response the finding was seen in, normally stored in a temp file; may be null. */
+        HttpRequestResponse evidence;
         /** Burp's scope result for {@link #url}; null until checked, and again after a scope change. */
         Boolean inScope;
 
-        Row(String time, OwaspFinding finding, String host, String url) {
-            this.time = time;
+        Row(OffsetDateTime firstSeen, OwaspFinding finding, String host, String url, HttpRequestResponse evidence) {
+            this.firstSeen = firstSeen;
             this.finding = finding;
             this.host = host;
             this.url = url;
+            this.evidence = evidence;
         }
     }
 
@@ -323,6 +635,11 @@ public final class DashboardTab implements FindingListener {
     private static final class FindingTableModel extends AbstractTableModel {
         private final String[] columns = {"Time", "Severity", "OWASP", "Issue", "Host", "URL"};
         private final List<Row> data = new ArrayList<>();
+        private final transient Supplier<OwaspEdition> edition;
+
+        FindingTableModel(Supplier<OwaspEdition> edition) {
+            this.edition = edition;
+        }
 
         void add(Row r) {
             data.add(r);
@@ -330,11 +647,8 @@ public final class DashboardTab implements FindingListener {
             fireTableRowsInserted(i, i);
         }
 
-        void rowChanged(Row r) {
-            int i = data.indexOf(r);
-            if (i >= 0) {
-                fireTableRowsUpdated(i, i);
-            }
+        int indexOf(Row r) {
+            return data.indexOf(r);
         }
 
         void clear() {
@@ -373,11 +687,11 @@ public final class DashboardTab implements FindingListener {
             Row row = data.get(r);
             switch (c) {
                 case 0:
-                    return row.time;
+                    return row.firstSeen.format(TIME_FMT);
                 case 1:
                     return row.finding.severity().name();
                 case 2:
-                    return row.finding.category().code();
+                    return row.finding.category().code(edition.get());
                 case 3:
                     return row.finding.name();
                 case 4:

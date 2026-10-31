@@ -20,7 +20,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * A03: flags request parameter values that are reflected unmodified in the response body.
+ * Injection: flags request parameter values that are reflected unmodified in the response body.
  * Passive hunting aid for XSS/injection surface — reported as INFORMATION / TENTATIVE for
  * manual confirmation.
  */
@@ -31,7 +31,7 @@ public final class ReflectedInputCheck implements Check {
 
     @Override
     public String id() {
-        return "A03-reflected-input";
+        return "reflected-input";
     }
 
     @Override
@@ -83,13 +83,13 @@ public final class ReflectedInputCheck implements Check {
                 // offsets unavailable -> skip request highlight
             }
 
-            findings.add(OwaspFinding.of(OwaspCategory.A03,
+            findings.add(OwaspFinding.of(OwaspCategory.INJECTION,
                     "Request parameter value reflected in response: " + p.name())
                     .severity(AuditIssueSeverity.INFORMATION)
                     .confidence(AuditIssueConfidence.TENTATIVE)
                     .detail("<p>The value of the <code>" + Html.escape(p.name()) + "</code> parameter is reflected "
                             + "unmodified in the response body. Reflected input is the primary surface for cross-site "
-                            + "scripting (XSS) and other injection issues (OWASP A03) and should be manually verified "
+                            + "scripting (XSS) and other injection issues and should be manually verified "
                             + "for correct, context-aware output encoding.</p>")
                     .remediation("<p>Apply context-aware output encoding when echoing user input and validate input "
                             + "server-side. This is a passive observation and requires manual confirmation.</p>")

@@ -13,7 +13,7 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** A02: flags password input fields served over cleartext HTTP. */
+/** Cryptographic failures: flags password input fields served over cleartext HTTP. */
 public final class PasswordOverHttpCheck implements Check {
 
     private static final Pattern PASSWORD_INPUT = Pattern.compile(
@@ -21,7 +21,7 @@ public final class PasswordOverHttpCheck implements Check {
 
     @Override
     public String id() {
-        return "A02-password-over-http";
+        return "password-over-http";
     }
 
     @Override
@@ -32,11 +32,11 @@ public final class PasswordOverHttpCheck implements Check {
         }
 
         if (PASSWORD_INPUT.matcher(ctx.body).find()) {
-            findings.add(OwaspFinding.of(OwaspCategory.A02, "Password field served over cleartext HTTP")
+            findings.add(OwaspFinding.of(OwaspCategory.CRYPTOGRAPHIC_FAILURES, "Password field served over cleartext HTTP")
                     .severity(AuditIssueSeverity.MEDIUM)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>This page is served over plain HTTP and contains a password input field. Credentials "
-                            + "entered here can be intercepted in transit (OWASP A02).</p>")
+                            + "entered here can be intercepted in transit.</p>")
                     .remediation("<p>Serve all pages that collect credentials exclusively over HTTPS, redirect HTTP to "
                             + "HTTPS, and enable HSTS.</p>")
                     .responseMarkers(passwordInputMarkers(ctx.responseString))

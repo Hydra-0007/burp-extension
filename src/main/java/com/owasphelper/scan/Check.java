@@ -7,7 +7,7 @@ import java.util.List;
 /** A single passive check. Implementations must be stateless and thread-safe. */
 public interface Check {
 
-    /** Stable identifier used in logging, e.g. "A05-security-headers". */
+    /** Stable identifier used in logging, e.g. "security-headers". */
     String id();
 
     /** Inspect the context and return any findings (never null). */

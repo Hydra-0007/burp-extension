@@ -6,16 +6,19 @@ import burp.api.montoya.core.BurpSuiteEdition;
 import burp.api.montoya.logging.Logging;
 import com.owasphelper.scan.Check;
 import com.owasphelper.scan.Checks;
+import com.owasphelper.scan.CommunityTrafficScanner;
 import com.owasphelper.scan.OwaspPassiveScanCheck;
 import com.owasphelper.scan.ScanCheckRegistration;
 import com.owasphelper.scan.checks.ActiveReflectedXssCheck;
+import com.owasphelper.settings.EditionSetting;
 import com.owasphelper.ui.DashboardTab;
 
 import java.util.List;
 
 /**
- * Entry point. Registers a passive scan check covering selected OWASP Top 10 (2021)
- * categories and a dashboard suite tab that lists findings live.
+ * Entry point. Registers checks for selected OWASP Top 10 categories and a dashboard suite tab that
+ * lists findings live. Burp Pro runs the checks through its scanner; Burp Community has no scanner, so
+ * there the passive checks run on Proxy and Repeater traffic instead.
  */
 public class OwaspTop10Extension implements BurpExtension {
 
@@ -27,43 +30,54 @@ public class OwaspTop10Extension implements BurpExtension {
         Logging logging = api.logging();
 
         List<Check> checks = Checks.all();
+        EditionSetting edition = new EditionSetting(api.persistence().preferences());
 
-        DashboardTab dashboard = new DashboardTab(api.scope());
+        DashboardTab dashboard = new DashboardTab(api, edition);
         api.userInterface().registerSuiteTab("OWASP Top 10", dashboard.getUiComponent());
 
-        OwaspPassiveScanCheck passiveCheck = new OwaspPassiveScanCheck(checks, dashboard, logging);
-        // Active check: only runs during an authorized Burp audit (it sends extra requests).
-        ActiveReflectedXssCheck activeCheck = new ActiveReflectedXssCheck(dashboard, logging);
-        // Never reference Burp's scanner interfaces here: see ScanCheckRegistration for why.
-        String scannerApi = ScanCheckRegistration.register(api, passiveCheck, activeCheck);
-
-        String edition = "Burp Suite";
-        boolean professional = false;
-        try {
-            var version = api.burpSuite().version();
-            edition = version.edition().displayName();
-            professional = version.edition() == BurpSuiteEdition.PROFESSIONAL;
-        } catch (RuntimeException | LinkageError ignored) {
-            // version lookup is best-effort for the banner only; never let it break loading
+        OwaspPassiveScanCheck passiveCheck = new OwaspPassiveScanCheck(checks, dashboard, logging, edition);
+        BurpSuiteEdition burpEdition = burpEdition(api);
+        boolean community = burpEdition == BurpSuiteEdition.COMMUNITY_EDITION;
+        String scanner;
+        if (community) {
+            CommunityTrafficScanner.start(api, passiveCheck);
+            scanner = "none in Burp Community, so the passive checks run on Proxy and Repeater traffic";
+        } else {
+            // Active check: only runs during an authorized Burp audit (it sends extra requests).
+            ActiveReflectedXssCheck activeCheck = new ActiveReflectedXssCheck(dashboard, logging, edition);
+            // Never reference Burp's scanner interfaces here: see ScanCheckRegistration for why.
+            scanner = ScanCheckRegistration.register(api, passiveCheck, activeCheck);
         }
 
         logging.logToOutput("========================================");
         logging.logToOutput(NAME + " loaded");
-        logging.logToOutput("Edition: " + edition);
-        logging.logToOutput("Scanner API: " + scannerApi);
-        logging.logToOutput("OWASP Top 10 (2021) passive checks: " + checks.size());
+        logging.logToOutput("Burp edition: " + (burpEdition == null ? "unknown" : burpEdition.displayName()));
+        logging.logToOutput("Scanner API: " + scanner);
+        logging.logToOutput("Findings are labelled with " + edition.get()
+                + ". Change the edition in the 'OWASP Top 10' tab.");
+        logging.logToOutput("Passive checks: " + checks.size());
         for (Check c : checks) {
             logging.logToOutput("  - " + c.id());
         }
-        logging.logToOutput("Active checks: 1");
-        logging.logToOutput("  - A03-reflected-xss (benign canary; runs only during an authorized audit)");
-        if (!professional) {
-            logging.logToOutput("NOTE: automated scanning requires Burp Suite Professional. "
-                    + "On Community, scan checks are not invoked automatically.");
+        if (community) {
+            logging.logToOutput("Active checks: none. The reflected-xss probe needs Burp Pro's scanner.");
+            logging.logToOutput("Tip: browse the target through Burp's proxy. Findings appear in the 'OWASP Top 10' tab.");
+        } else {
+            logging.logToOutput("Active checks: 1");
+            logging.logToOutput("  - reflected-xss (benign canary; runs only during an authorized audit)");
+            logging.logToOutput("Tip: enable Scan > Passive audit and add your target to scope, then browse the site. "
+                    + "Run an active audit to exercise the reflected-XSS check. "
+                    + "Findings appear in the Issues list and the 'OWASP Top 10' tab.");
         }
-        logging.logToOutput("Tip: enable Scan > Passive audit and add your target to scope, then browse the site. "
-                + "Run an active audit to exercise the reflected-XSS check. "
-                + "Findings appear in the Issues list and the 'OWASP Top 10' tab.");
         logging.logToOutput("========================================");
+    }
+
+    /** Burp's edition, or null if this Burp can't report it. */
+    private static BurpSuiteEdition burpEdition(MontoyaApi api) {
+        try {
+            return api.burpSuite().version().edition();
+        } catch (RuntimeException | LinkageError e) {
+            return null;
+        }
     }
 }

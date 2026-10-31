@@ -12,12 +12,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-/** A05: flags missing defensive HTTP response headers on HTML documents. */
+/** Security misconfiguration: flags missing defensive HTTP response headers on HTML documents. */
 public final class SecurityHeadersCheck implements Check {
 
     @Override
     public String id() {
-        return "A05-security-headers";
+        return "security-headers";
     }
 
     @Override
@@ -31,7 +31,7 @@ public final class SecurityHeadersCheck implements Check {
 
         String csp = Http.headerValue(ctx.responseHeaders, "Content-Security-Policy");
         if (isBlank(csp)) {
-            findings.add(OwaspFinding.of(OwaspCategory.A05, "Missing Content-Security-Policy header")
+            findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Missing Content-Security-Policy header")
                     .severity(AuditIssueSeverity.LOW)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>The response does not set a <code>Content-Security-Policy</code> (CSP) header. "
@@ -44,7 +44,7 @@ public final class SecurityHeadersCheck implements Check {
 
         String xcto = Http.headerValue(ctx.responseHeaders, "X-Content-Type-Options");
         if (xcto == null || !xcto.toLowerCase(Locale.ROOT).contains("nosniff")) {
-            findings.add(OwaspFinding.of(OwaspCategory.A05, "Missing X-Content-Type-Options: nosniff")
+            findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Missing X-Content-Type-Options: nosniff")
                     .severity(AuditIssueSeverity.LOW)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>The response does not set <code>X-Content-Type-Options: nosniff</code>. Without it, "
@@ -58,7 +58,7 @@ public final class SecurityHeadersCheck implements Check {
         String xfo = Http.headerValue(ctx.responseHeaders, "X-Frame-Options");
         boolean cspFrameAncestors = csp != null && csp.toLowerCase(Locale.ROOT).contains("frame-ancestors");
         if (isBlank(xfo) && !cspFrameAncestors) {
-            findings.add(OwaspFinding.of(OwaspCategory.A05,
+            findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION,
                     "Missing clickjacking protection (X-Frame-Options / CSP frame-ancestors)")
                     .severity(AuditIssueSeverity.LOW)
                     .confidence(AuditIssueConfidence.FIRM)
@@ -71,7 +71,7 @@ public final class SecurityHeadersCheck implements Check {
         }
 
         if (isBlank(Http.headerValue(ctx.responseHeaders, "Referrer-Policy"))) {
-            findings.add(OwaspFinding.of(OwaspCategory.A05, "Missing Referrer-Policy header")
+            findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Missing Referrer-Policy header")
                     .severity(AuditIssueSeverity.INFORMATION)
                     .confidence(AuditIssueConfidence.FIRM)
                     .detail("<p>No <code>Referrer-Policy</code> header is set. Full referrer URLs may leak sensitive "
@@ -82,7 +82,7 @@ public final class SecurityHeadersCheck implements Check {
         }
 
         if (isBlank(Http.headerValue(ctx.responseHeaders, "Permissions-Policy"))) {
-            findings.add(OwaspFinding.of(OwaspCategory.A05, "Missing Permissions-Policy header")
+            findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Missing Permissions-Policy header")
                     .severity(AuditIssueSeverity.INFORMATION)
                     .confidence(AuditIssueConfidence.TENTATIVE)
                     .detail("<p>No <code>Permissions-Policy</code> header is set. This header lets you disable powerful "

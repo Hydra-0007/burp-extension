@@ -15,6 +15,7 @@ import burp.api.montoya.scanner.AuditResult;
 import burp.api.montoya.scanner.audit.insertionpoint.AuditInsertionPoint;
 import burp.api.montoya.scanner.audit.issues.AuditIssue;
 
+import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.scan.Checks;
 import com.owasphelper.scan.OwaspPassiveScanCheck;
@@ -43,7 +44,7 @@ public class RunChecks {
     public static void main(String[] args) {
         installFakeFactory();
 
-        OwaspPassiveScanCheck scan = new OwaspPassiveScanCheck(Checks.all(), null, null);
+        OwaspPassiveScanCheck scan = new OwaspPassiveScanCheck(Checks.all(), null, null, () -> OwaspEdition.OWASP_2025);
 
         // 1. HTML response with no security headers -> five A05 header findings.
         List<OwaspFinding> f1 = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
@@ -181,13 +182,14 @@ public class RunChecks {
     }
 
     private static long countCat(List<OwaspFinding> findings, String code) {
-        return findings.stream().filter(f -> f.category().code().startsWith(code)).count();
+        return findings.stream().filter(f -> f.category().code(OwaspEdition.OWASP_2021).startsWith(code)).count();
     }
 
     private static List<OwaspFinding> run(OwaspPassiveScanCheck scan, HttpRequest request, HttpResponse response) {
         List<OwaspFinding> collected = new ArrayList<>();
         OwaspPassiveScanCheck instrumented =
-                new OwaspPassiveScanCheck(Checks.all(), (f, host, url) -> collected.add(f), null);
+                new OwaspPassiveScanCheck(Checks.all(), (f, host, url, evidence) -> collected.add(f), null,
+                        () -> OwaspEdition.OWASP_2025);
         instrumented.doCheck(rr(request, response));
         return collected;
     }
@@ -246,7 +248,7 @@ public class RunChecks {
                         param(HttpParameterType.URL, "q", "x")),
                 resp(200, List.of(h("Content-Type", "text/html")), "x"));
 
-        AuditResult result = new ActiveReflectedXssCheck(null, null).doCheck(base, insertionPoint, http);
+        AuditResult result = new ActiveReflectedXssCheck(null, null, () -> OwaspEdition.OWASP_2025).doCheck(base, insertionPoint, http);
         return result.auditIssues().size();
     }
 
