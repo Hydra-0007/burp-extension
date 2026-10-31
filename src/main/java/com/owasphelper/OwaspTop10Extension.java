@@ -28,7 +28,7 @@ public class OwaspTop10Extension implements BurpExtension {
 
         List<Check> checks = Checks.all();
 
-        DashboardTab dashboard = new DashboardTab();
+        DashboardTab dashboard = new DashboardTab(api.scope());
         api.userInterface().registerSuiteTab("OWASP Top 10", dashboard.getUiComponent());
 
         OwaspPassiveScanCheck passiveCheck = new OwaspPassiveScanCheck(checks, dashboard, logging);

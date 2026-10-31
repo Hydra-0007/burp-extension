@@ -102,6 +102,17 @@ belong to one page (XSS, SQL errors, reflected input, secrets, directory listing
 forms) are listed once per URL path, so the same bug on `/search` and `/profile` shows as two rows. Select a
 row to read the full detail, remediation, and background. **Clear** resets the view.
 
+Two buttons filter the list by Burp's target scope:
+
+- **Show only in-scope** lists only findings whose URL is in scope. The summary then counts what is shown,
+  for example `In-scope findings: 3 of 6`.
+- **Show all websites** (the default) lists every finding, including third-party sites that passed through
+  Burp.
+
+The list updates as soon as you change the scope. If a finding listed once per host was first seen on an
+out-of-scope URL, such as the `http://` redirect of an in-scope `https://` site, the row switches to the
+next in-scope URL where the same finding turns up, so the filter doesn't hide it.
+
 ## Project layout
 
 ```
