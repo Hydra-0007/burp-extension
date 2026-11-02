@@ -5,7 +5,8 @@ that **passively** inspects the traffic already flowing through Burp and flags i
 [**OWASP Top 10:2025**](https://top10.owasp.org/2025), or to the 2021 edition if you prefer. Findings are listed
 in a dedicated **OWASP Top 10** tab, where you can read the request and response behind each one, send the
 request to Repeater, and export a report. In Burp Pro the findings are also added to Burp's **Issues** list,
-and one opt-in **active** check (reflected XSS) runs during Burp audits.
+and one opt-in **active** check (reflected XSS) runs during Burp audits. An optional **AI assistant** can
+explain any finding using your own AI provider and key (see [AI assistant](#ai-assistant-optional)).
 
 > **Authorized use only.** Run this only against applications you own or are explicitly permitted to test.
 > The **passive** checks inspect responses Burp already received and send nothing of their own. The single
@@ -167,15 +168,19 @@ Select a row to see it in the tabs below the list:
   the finding points at highlighted (for example the `Access-Control-Allow-Origin` header or the SQL error
   message). Findings about something missing, such as a header, have nothing to highlight. The messages are
   kept in Burp's temporary files rather than in memory.
+- **AI analysis**: the reply from the optional AI assistant, once you ask it about the finding (see
+  [AI assistant](#ai-assistant-optional)).
 
 Right-click a row for:
 
 - **Send to Repeater**: opens the request in a new Repeater tab named after the finding.
 - **Copy URL**: copies the row's URL to the clipboard.
+- **Ask AI about this finding**: sends the finding to your configured AI provider and shows the reply in the
+  **AI analysis** tab (see [AI assistant](#ai-assistant-optional)).
 
 The toolbar has the OWASP edition drop-down (see [OWASP Top 10 edition](#owasp-top-10-edition)), the two scope
-filter buttons described below, **Export...** (see [Exporting a report](#exporting-a-report)), and **Clear**,
-which empties the list.
+filter buttons described below, **Export...** (see [Exporting a report](#exporting-a-report)), **AI...**
+(see [AI assistant](#ai-assistant-optional)), and **Clear**, which empties the list.
 
 Two buttons filter the list by Burp's target scope:
 
@@ -210,6 +215,57 @@ file. Finding text can include values from the tested site, so the HTML report c
 Content-Security-Policy that blocks scripts, and CSV cells that start with `=`, `+`, `-`, `@`, a tab or a
 carriage return get a leading `'` so spreadsheets don't run them as formulas.
 
+## AI assistant (optional)
+
+The assistant can look at one finding and tell you whether it's likely real, how to confirm it by hand in
+Burp, and how to fix it. It is **off by default** and uses **your own** AI provider and key, not Burp's
+built-in AI, so it works in both Burp Professional and Community and on any Burp version (it talks to the
+provider directly over HTTPS and needs no Burp AI credits).
+
+### Set it up
+
+Click **AI...** on the **OWASP Top 10** tab and fill in:
+
+- **Enable the AI assistant** — the on/off switch.
+- **Provider** — picking one fills in a sensible **Base URL** and a suggested **Model**:
+  - **OpenAI** — `https://api.openai.com/v1`
+  - **Google Gemini** — its OpenAI-compatible endpoint, `https://generativelanguage.googleapis.com/v1beta/openai`
+  - **Anthropic Claude** — its OpenAI-compatible endpoint, `https://api.anthropic.com/v1`
+  - **Ollama (local)** — `http://localhost:11434/v1`, for a model running on your own machine (no key needed)
+  - **Custom** — any other OpenAI-compatible endpoint (a local gateway, a proxy, another vendor)
+- **API key** — sent as a `Bearer` token. Leave it blank to read the `OWASP_HELPER_AI_KEY` environment
+  variable instead, so the key is not written to disk (see below).
+- **Model** — the model name your account can use. These change over time, so set one that exists for you;
+  the suggested values are only a starting point.
+- **Max tokens** — the longest reply, in tokens. Blank or `0` lets the provider decide.
+- **Temperature** — blank uses the provider default; lower is more focused (`0.2` suits security work).
+
+Click **Test connection** to send one tiny prompt and check the setup. Settings are saved in Burp's user
+preferences, so they survive restarts.
+
+All providers are reached through the **OpenAI "chat completions"** format, so one setup works for all of
+them. Anthropic is used through its OpenAI-compatible endpoint rather than its native Messages API.
+
+### Use it
+
+Right-click a finding and choose **Ask AI about this finding**. The reply appears in the **AI analysis** tab
+under the list, in three parts: an assessment (likely true or false positive, with a reason), how to confirm
+it manually, and the key fix.
+
+### Privacy and safety
+
+- It runs **only when you click**. Nothing is sent while you browse.
+- Each request contains just that one finding and its request and response, with **`Cookie`, `Set-Cookie`,
+  `Authorization` and similar headers blanked**, common **secrets redacted** (API keys, bearer tokens, private
+  keys, JWTs) and the messages **truncated**. Reports and prompts never include your full session.
+- The request goes **straight to the provider you configured, not through Burp's proxy**, so it doesn't show
+  up in your target's history.
+- The AI's answer is shown as plain text (HTML-escaped) and can be wrong — treat it as a lead, and confirm
+  findings yourself.
+- Using a cloud provider sends finding data to that third party and spends your own account's credits. For
+  client engagements, check that your rules allow this; for sensitive work, a local **Ollama** model keeps
+  everything on your machine.
+
 ## Project layout
 
 ```
@@ -221,6 +277,13 @@ src/main/java/com/owasphelper/
 │   └── OwaspFinding.java             # check result (builder)
 ├── settings/
 │   └── EditionSetting.java           # the chosen edition, saved in Burp's user preferences
+├── ai/
+│   ├── AiProvider.java               # provider presets (OpenAI, Gemini, Anthropic, Ollama, custom)
+│   ├── AiSettings.java               # AI configuration, saved in Burp's user preferences
+│   ├── AiClient.java                 # OpenAI-compatible chat-completions call over the JDK HTTP client
+│   ├── FindingPrompt.java            # builds the system/user prompt for a finding
+│   ├── Redactor.java                 # strips secrets and trims evidence before it is sent
+│   └── AiException.java              # a failed AI request, with a user-facing message
 ├── scan/
 │   ├── Check.java                    # check interface
 │   ├── Checks.java                   # registry of all checks
@@ -237,10 +300,12 @@ src/main/java/com/owasphelper/
 │   ├── ReportEntry.java              # one exported dashboard row
 │   └── ReportWriter.java             # builds the report text
 ├── ui/
-│   └── DashboardTab.java             # Swing suite tab: findings list, message viewers, menu, export
+│   ├── DashboardTab.java             # Swing suite tab: findings list, message viewers, menu, export, Ask AI
+│   └── AiSettingsDialog.java         # dialog for the AI provider, key and model
 └── util/
     ├── Html.java                     # HTML escaping + plain-text conversion
-    └── Http.java                     # header lookup + marker helpers
+    ├── Http.java                     # header lookup + marker helpers
+    └── Json.java                     # tiny JSON quoter and parser for AI requests/responses
 src/main/resources/META-INF/services/burp.api.montoya.BurpExtension   # entry-point registration
 ```
 
@@ -292,6 +357,15 @@ javac --release 17 -cp "out:lib/montoya-api-2026.7.jar" -d testout test/RunCheck
 java -cp "testout:out:lib/montoya-api-2026.7.jar" RunChecks
 ```
 
+`test/AiTests.java` covers the AI helper code (the JSON parser, the secret redactor, and the HTTP client
+against a local fake server). It declares the `com.owasphelper.ai` package so it can reach the
+package-private redactor, and needs no network:
+
+```bash
+javac --release 17 -cp "out:lib/montoya-api-2026.7.jar" -d testout test/AiTests.java
+java -cp "testout:out:lib/montoya-api-2026.7.jar" com.owasphelper.ai.AiTests
+```
+
 ## Notes and limitations
 
 - Passive checks observe only what is in the traffic; they do not prove exploitability. Reflected-input,
@@ -301,6 +375,9 @@ java -cp "testout:out:lib/montoya-api-2026.7.jar" RunChecks
 - The dashboard list is kept in memory, so it starts empty after Burp restarts or the extension reloads.
   Export a report to keep it. In Burp Pro the findings also stay in the project's Issues list.
 - In Burp Pro this complements, and does not replace, Burp's own scanner. Run both.
+- The AI assistant is optional and advisory. It uses your own provider and key, runs only when you ask it
+  about a finding, and its answers can be wrong — confirm them yourself. See
+  [AI assistant](#ai-assistant-optional).
 
 ## License / attribution
 

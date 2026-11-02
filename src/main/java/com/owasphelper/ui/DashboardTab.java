@@ -11,6 +11,10 @@ import burp.api.montoya.scope.Scope;
 import burp.api.montoya.ui.editor.EditorOptions;
 import burp.api.montoya.ui.editor.HttpRequestEditor;
 import burp.api.montoya.ui.editor.HttpResponseEditor;
+import com.owasphelper.ai.AiClient;
+import com.owasphelper.ai.AiException;
+import com.owasphelper.ai.AiSettings;
+import com.owasphelper.ai.FindingPrompt;
 import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.report.ReportEntry;
@@ -68,6 +72,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
@@ -89,18 +94,24 @@ public final class DashboardTab implements FindingListener {
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final String NO_FINDINGS = "No findings yet. Browse the target through Burp.";
     private static final String SELECT_PROMPT = "<p>Select a finding to see details.</p>";
+    private static final String AI_PROMPT = "<p>Select a finding, right-click it and choose "
+            + "<b>Ask AI about this finding</b>. Set up your own AI provider first with the <b>AI...</b> button.</p>";
     private static final String EXPORT_TITLE = "Export findings";
     private static final int REPEATER_TAB_NAME_LIMIT = 40;
 
     private final MontoyaApi api;
     private final Scope scope;
     private final EditionSetting edition;
+    private final AiSettings aiSettings;
     private final JPanel root;
     private final FindingTableModel model;
     private final TableRowSorter<FindingTableModel> sorter;
     private final RowFilter<FindingTableModel, Integer> inScopeFilter;
     private final JTable table;
     private final JEditorPane advisory;
+    private final JEditorPane aiOutput;
+    private final JTabbedPane detailTabs;
+    private final JScrollPane aiScroll;
     private final HttpRequestEditor requestViewer;
     private final HttpResponseEditor responseViewer;
     private final HttpRequest emptyRequest;
@@ -108,6 +119,8 @@ public final class DashboardTab implements FindingListener {
     private final JLabel summary;
     private final JMenuItem sendToRepeater = new JMenuItem("Send to Repeater");
     private final JMenuItem copyUrl = new JMenuItem("Copy URL");
+    private final JMenuItem askAi = new JMenuItem("Ask AI about this finding");
+    private SwingWorker<String, Void> aiWorker;
     private final Map<String, Row> rowsByKey = new HashMap<>();
     /** Rows whose first sighting has been copied to disk. Updated by the scanner threads, so concurrent. */
     private final Set<String> keysWithStoredEvidence = ConcurrentHashMap.newKeySet();
@@ -116,13 +129,15 @@ public final class DashboardTab implements FindingListener {
     private Row menuRow;
 
     /**
-     * @param api     Burp's API, for the target scope, message viewers, Repeater and dialog parent
-     * @param edition the OWASP Top 10 edition to label findings with
+     * @param api        Burp's API, for the target scope, message viewers, Repeater and dialog parent
+     * @param edition    the OWASP Top 10 edition to label findings with
+     * @param aiSettings the user's own AI provider configuration for the "Ask AI" action
      */
-    public DashboardTab(MontoyaApi api, EditionSetting edition) {
+    public DashboardTab(MontoyaApi api, EditionSetting edition, AiSettings aiSettings) {
         this.api = Objects.requireNonNull(api, "api");
         this.scope = api.scope();
         this.edition = Objects.requireNonNull(edition, "edition");
+        this.aiSettings = Objects.requireNonNull(aiSettings, "aiSettings");
         this.model = new FindingTableModel(edition);
         this.sorter = new TableRowSorter<>(model);
         this.inScopeFilter = new RowFilter<>() {
@@ -152,15 +167,21 @@ public final class DashboardTab implements FindingListener {
         advisory.setEditable(false);
         advisory.setContentType("text/html");
         advisory.setText(wrapHtml(SELECT_PROMPT));
+        aiOutput = new JEditorPane();
+        aiOutput.setEditable(false);
+        aiOutput.setContentType("text/html");
+        aiOutput.setText(wrapHtml(AI_PROMPT));
         requestViewer = api.userInterface().createHttpRequestEditor(EditorOptions.READ_ONLY);
         responseViewer = api.userInterface().createHttpResponseEditor(EditorOptions.READ_ONLY);
         emptyRequest = HttpRequest.httpRequest("");
         emptyResponse = HttpResponse.httpResponse("");
 
-        JTabbedPane detailTabs = new JTabbedPane();
+        aiScroll = new JScrollPane(aiOutput);
+        detailTabs = new JTabbedPane();
         detailTabs.addTab("Advisory", new JScrollPane(advisory));
         detailTabs.addTab("Request", requestViewer.uiComponent());
         detailTabs.addTab("Response", responseViewer.uiComponent());
+        detailTabs.addTab("AI analysis", aiScroll);
 
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(table), detailTabs);
         split.setResizeWeight(0.5);
@@ -197,6 +218,9 @@ public final class DashboardTab implements FindingListener {
         JButton export = new JButton("Export...");
         export.setToolTipText("Save the listed findings as an HTML, CSV or JSON report");
         export.addActionListener(e -> export());
+        JButton aiButton = new JButton("AI...");
+        aiButton.setToolTipText("Configure the AI assistant (bring your own provider and API key)");
+        aiButton.addActionListener(e -> AiSettingsDialog.open(dialogParent(), aiSettings));
         JButton clear = new JButton("Clear");
         clear.addActionListener(e -> clear());
 
@@ -208,6 +232,8 @@ public final class DashboardTab implements FindingListener {
         buttons.add(allButton);
         buttons.add(Box.createHorizontalStrut(12));
         buttons.add(export);
+        buttons.add(Box.createHorizontalStrut(6));
+        buttons.add(aiButton);
         buttons.add(Box.createHorizontalStrut(6));
         buttons.add(clear);
 
@@ -221,8 +247,11 @@ public final class DashboardTab implements FindingListener {
         JPopupMenu menu = new JPopupMenu();
         sendToRepeater.addActionListener(e -> sendToRepeater(menuRow));
         copyUrl.addActionListener(e -> copyUrl(menuRow));
+        askAi.addActionListener(e -> askAi(menuRow));
         menu.add(sendToRepeater);
         menu.add(copyUrl);
+        menu.addSeparator();
+        menu.add(askAi);
         menu.addPopupMenuListener(new PopupMenuListener() {
             @Override
             public void popupMenuWillBecomeVisible(PopupMenuEvent e) {
@@ -238,6 +267,7 @@ public final class DashboardTab implements FindingListener {
                 }
                 sendToRepeater.setEnabled(menuRow != null && menuRow.evidence != null);
                 copyUrl.setEnabled(menuRow != null && !menuRow.url.isEmpty());
+                askAi.setEnabled(menuRow != null);
             }
 
             @Override
@@ -463,6 +493,78 @@ public final class DashboardTab implements FindingListener {
         } catch (IllegalStateException | HeadlessException e) {
             // the clipboard is busy or unavailable; nothing useful to do
         }
+    }
+
+    // ---- AI assistant ----
+
+    /** Asks the user's configured AI provider to assess the selected finding, off the EDT. */
+    private void askAi(Row row) {
+        if (row == null) {
+            return;
+        }
+        if (!aiSettings.isConfigured()) {
+            int choice = JOptionPane.showConfirmDialog(dialogParent(),
+                    "No AI provider is set up yet. Open AI settings now?", "Ask AI",
+                    JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE);
+            if (choice == JOptionPane.YES_OPTION) {
+                AiSettingsDialog.open(dialogParent(), aiSettings);
+            }
+            return;
+        }
+        detailTabs.setSelectedComponent(aiScroll);
+        aiOutput.setText(wrapHtml("<h2>" + Html.escape(row.finding.name())
+                + "</h2><p><i>Asking the AI provider&hellip;</i></p>"));
+        aiOutput.setCaretPosition(0);
+
+        final OwaspFinding finding = row.finding;
+        final String host = row.host;
+        final String url = row.url;
+        final HttpRequestResponse evidence = row.evidence;
+        final OwaspEdition labels = edition.get();
+        final AiSettings.Snapshot cfg = aiSettings.snapshot();
+        if (aiWorker != null && !aiWorker.isDone()) {
+            aiWorker.cancel(true); // a newer question replaces an in-flight one
+        }
+        SwingWorker<String, Void> worker = new SwingWorker<>() {
+            @Override
+            protected String doInBackground() throws AiException {
+                return AiClient.complete(cfg, FindingPrompt.systemMessage(),
+                        FindingPrompt.userMessage(finding, labels, host, url, evidence));
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    renderAi(finding, cfg, get(), null);
+                } catch (CancellationException ignored) {
+                    // superseded by a newer request
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (ExecutionException e) {
+                    renderAi(finding, cfg, null, e.getCause());
+                }
+            }
+        };
+        aiWorker = worker;
+        worker.execute();
+    }
+
+    /** Shows the AI's answer, or the failure, in the AI analysis tab. AI text is escaped before display. */
+    private void renderAi(OwaspFinding finding, AiSettings.Snapshot cfg, String answer, Throwable error) {
+        StringBuilder html = new StringBuilder();
+        html.append("<h2>").append(Html.escape(finding.name())).append("</h2>");
+        if (error != null) {
+            String message = error.getMessage() == null ? error.toString() : error.getMessage();
+            html.append("<p style='color:#c62828;'><b>The AI request failed.</b></p><p>")
+                    .append(Html.escape(message)).append("</p>");
+        } else {
+            html.append("<div style='white-space:pre-wrap;'>")
+                    .append(Html.escape(answer).replace("\n", "<br>")).append("</div>");
+        }
+        html.append("<hr><p style='color:#777;'>Generated by ").append(Html.escape(cfg.model()))
+                .append(". AI answers can be wrong; confirm findings yourself.</p>");
+        aiOutput.setText(wrapHtml(html.toString()));
+        aiOutput.setCaretPosition(0);
     }
 
     // ---- export ----
