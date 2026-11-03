@@ -9,6 +9,7 @@ import com.owasphelper.scan.Checks;
 import com.owasphelper.scan.CommunityTrafficScanner;
 import com.owasphelper.scan.OwaspPassiveScanCheck;
 import com.owasphelper.scan.ScanCheckRegistration;
+import com.owasphelper.ai.AiSettings;
 import com.owasphelper.scan.checks.ActiveReflectedXssCheck;
 import com.owasphelper.settings.EditionSetting;
 import com.owasphelper.ui.DashboardTab;
@@ -31,8 +32,9 @@ public class OwaspTop10Extension implements BurpExtension {
 
         List<Check> checks = Checks.all();
         EditionSetting edition = new EditionSetting(api.persistence().preferences());
+        AiSettings aiSettings = new AiSettings(api.persistence().preferences());
 
-        DashboardTab dashboard = new DashboardTab(api, edition);
+        DashboardTab dashboard = new DashboardTab(api, edition, aiSettings);
         api.userInterface().registerSuiteTab("OWASP Top 10", dashboard.getUiComponent());
 
         OwaspPassiveScanCheck passiveCheck = new OwaspPassiveScanCheck(checks, dashboard, logging, edition);
@@ -55,6 +57,9 @@ public class OwaspTop10Extension implements BurpExtension {
         logging.logToOutput("Scanner API: " + scanner);
         logging.logToOutput("Findings are labelled with " + edition.get()
                 + ". Change the edition in the 'OWASP Top 10' tab.");
+        logging.logToOutput("AI assistant: " + (aiSettings.isEnabled()
+                ? "on, using " + aiSettings.describe()
+                : "off. Turn it on with the 'AI...' button on the 'OWASP Top 10' tab."));
         logging.logToOutput("Passive checks: " + checks.size());
         for (Check c : checks) {
             logging.logToOutput("  - " + c.id());
