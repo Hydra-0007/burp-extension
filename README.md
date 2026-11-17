@@ -7,8 +7,9 @@ in a dedicated **OWASP Top 10** tab, where you can read the request and response
 request to Repeater, and export a report. In Burp Pro the findings are also added to Burp's **Issues** list,
 and one opt-in **active** check (reflected XSS) runs during Burp audits. In Burp Pro the list is also saved in
 your project, so it is still there when you reopen it (see [Saved with the project](#saved-with-the-project)).
-An optional **AI assistant** can explain any finding using your own AI provider and key (see
-[AI assistant](#ai-assistant-optional)).
+An optional **AI assistant** can explain a finding, triage the whole list for likely false positives, read
+captured traffic for issues the fixed checks miss, and build a test request for Repeater, all using your own
+AI provider and key (see [AI assistant](#ai-assistant-optional)).
 
 > **Authorized use only.** Run this only against applications you own or are explicitly permitted to test.
 > The **passive** checks inspect responses Burp already received and send nothing of their own. The single
@@ -180,11 +181,15 @@ Right-click a row for:
 - **Copy URL**: copies the row's URL to the clipboard.
 - **Ask AI about this finding**: sends the finding to your configured AI provider and shows the reply in the
   **AI analysis** tab (see [AI assistant](#ai-assistant-optional)).
+- **AI: build a test request** and **Send AI test request to Repeater**: ask the AI for a request that would
+  confirm the finding, then open it in Repeater (see [AI assistant](#ai-assistant-optional)).
+
+The **AI** column shows the verdict from **Review listed findings** (blank until you run it).
 
 The toolbar has the OWASP edition drop-down (see [OWASP Top 10 edition](#owasp-top-10-edition)), the two scope
 filter buttons described below, **Scan captured traffic** and **Crawl & scan site...** (see
-[Scanning on demand](#scanning-on-demand)), **Export...** (see [Exporting a report](#exporting-a-report)),
-**AI...** (see [AI assistant](#ai-assistant-optional)), and **Clear**, which asks for confirmation and then
+[Scanning on demand](#scanning-on-demand)), **Export...** (see [Exporting a report](#exporting-a-report)), the
+**AI ▾** menu (see [AI assistant](#ai-assistant-optional)), and **Clear**, which asks for confirmation and then
 removes every finding from the list and, in Burp Pro, from the project.
 
 Two buttons filter the list by Burp's target scope:
@@ -272,17 +277,27 @@ carriage return get a leading `'` so spreadsheets don't run them as formulas.
 
 ## AI assistant (optional)
 
-The assistant can look at one finding and tell you whether it's likely real, how to confirm it by hand in
-Burp, and how to fix it. It is **off by default** and uses **your own** AI, not Burp's built-in AI, so it
-works in both Burp Professional and Community and on any Burp version, and needs no Burp AI credits.
+The assistant does four things, all from the **AI ▾** menu or a finding's right-click menu. It is **off by
+default** and uses **your own** AI, not Burp's built-in AI, so it works in both Burp Professional and Community
+and on any Burp version, and needs no Burp AI credits.
+
+- **Explain a finding** — tell you whether it's likely real, how to confirm it by hand, and the fix.
+- **Review listed findings** — triage the whole list, marking each as likely real, likely a false positive, or
+  uncertain, in a new **AI** column.
+- **Find issues in captured traffic** — read the captured requests for problems the fixed checks miss,
+  including possible logic/access-control flaws (IDOR, authorization gaps), and add them as leads tagged
+  `[AI]`.
+- **Build a test request** — write a request that would confirm a finding, ready to send to Repeater.
 
 Out of the box it is set up for a **local model served by [Ollama](https://ollama.com)** on your own
 machine (`http://localhost:11434/v1`, suggested model `qwen2.5-coder:7b`), so no API key is needed and **no
-finding data leaves your computer**. You can switch to a cloud provider in the settings if you prefer.
+finding data leaves your computer**. You can switch to a cloud provider in the settings if you prefer. The
+whole-list features send one request per finding or per captured request, so a local model can be slow; they
+are capped (60 findings for a review, 20 requests for a traffic scan) to keep a run bounded.
 
 ### Set it up
 
-Click **AI...** on the **OWASP Top 10** tab and fill in:
+Open **AI ▾ → Settings...** on the **OWASP Top 10** tab and fill in:
 
 - **Enable the AI assistant** — the on/off switch.
 - **Provider** — picking one fills in a sensible **Base URL** and a suggested **Model**:
@@ -307,16 +322,28 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
 
 ### Use it
 
-Right-click a finding and choose **Ask AI about this finding**. The reply appears in the **AI analysis** tab
-under the list, in three parts: an assessment (likely true or false positive, with a reason), how to confirm
-it manually, and the key fix.
+- **Explain one finding:** right-click it and choose **Ask AI about this finding**. The reply appears in the
+  **AI analysis** tab under the list, in three parts: an assessment (likely true or false positive, with a
+  reason), how to confirm it manually, and the key fix.
+- **Review the whole list:** choose **AI ▾ → Review listed findings**. Each listed finding gets a verdict in
+  the **AI** column (Likely real / False positive? / Uncertain), and the **AI analysis** tab shows the counts
+  and the reason for each. It reviews the findings currently shown, so the scope filter applies. Verdicts are
+  advisory and are not saved; run it again after a restart.
+- **Find issues in captured traffic:** choose **AI ▾ → Find issues in captured traffic**. The AI reads the
+  captured requests (optionally in-scope only) and adds anything it spots as a finding tagged `[AI]`, marked
+  tentative. These are **leads to confirm**, not confirmed bugs, and can include logic flaws the fixed checks
+  cannot detect.
+- **Build a test request:** right-click a finding and choose **AI: build a test request**. The suggested raw
+  request appears in the **AI analysis** tab; right-click again and choose **Send AI test request to Repeater**
+  to open it in Repeater. Review it before sending, and only test targets you are authorized to test.
 
 ### Privacy and safety
 
 - It runs **only when you click**. Nothing is sent while you browse.
-- Each request contains just that one finding and its request and response, with **`Cookie`, `Set-Cookie`,
-  `Authorization` and similar headers blanked**, common **secrets redacted** (API keys, bearer tokens, private
-  keys, JWTs) and the messages **truncated**. Reports and prompts never include your full session.
+- Each request contains just one finding (or one captured request, for "Find issues in captured traffic") with
+  its request and response, with **`Cookie`, `Set-Cookie`, `Authorization` and similar headers blanked**,
+  common **secrets redacted** (API keys, bearer tokens, private keys, JWTs) and the messages **truncated**.
+  Reports and prompts never include your full session.
 - The request goes **straight to the provider you configured, not through Burp's proxy**, so it doesn't show
   up in your target's history.
 - The AI's answer is shown as plain text (HTML-escaped) and can be wrong — treat it as a lead, and confirm
@@ -343,7 +370,8 @@ src/main/java/com/owasphelper/
 │   ├── AiProvider.java               # provider presets (OpenAI, Gemini, Anthropic, Ollama, custom)
 │   ├── AiSettings.java               # AI configuration, saved in Burp's user preferences
 │   ├── AiClient.java                 # OpenAI-compatible chat-completions call over the JDK HTTP client
-│   ├── FindingPrompt.java            # builds the system/user prompt for a finding
+│   ├── FindingPrompt.java            # builds the system/user prompt for the "explain a finding" reply
+│   ├── AiTasks.java                  # review, find-issues and build-test-request prompts + reply parsing
 │   ├── Redactor.java                 # strips secrets and trims evidence before it is sent
 │   └── AiException.java              # a failed AI request, with a user-facing message
 ├── scan/
@@ -439,9 +467,9 @@ java -cp "testout:out:lib/montoya-api-2026.7.jar" com.owasphelper.ai.AiTests
   and the findings also stay in the project's Issues list. Burp Community has no project files, so there the
   list starts empty each time the extension loads; export a report to keep it.
 - In Burp Pro this complements, and does not replace, Burp's own scanner. Run both.
-- The AI assistant is optional and advisory. It uses your own provider and key, runs only when you ask it
-  about a finding, and its answers can be wrong — confirm them yourself. See
-  [AI assistant](#ai-assistant-optional).
+- The AI assistant is optional and advisory. It uses your own provider and key, runs only when you ask it, and
+  its answers can be wrong — confirm them yourself. Issues it adds from traffic are tagged `[AI]` and marked
+  tentative, and its review verdicts are a triage aid, not proof. See [AI assistant](#ai-assistant-optional).
 
 ## License / attribution
 

@@ -124,6 +124,21 @@ public final class WebsiteScanner {
         }
     }
 
+    /**
+     * The captured traffic (Proxy history + Site map), de-duplicated, for callers that want to work through
+     * it themselves, for example the AI assistant. Reads the project on the calling thread.
+     *
+     * @param inScopeOnly limit to URLs in Burp's target scope
+     * @param limit       at most this many items (oldest kept first), or all of them if {@code <= 0}
+     */
+    public List<HttpRequestResponse> capturedTraffic(boolean inScopeOnly, int limit) {
+        List<HttpRequestResponse> all = collectCaptured(inScopeOnly);
+        if (limit > 0 && all.size() > limit) {
+            return new ArrayList<>(all.subList(0, limit));
+        }
+        return all;
+    }
+
     /** Proxy history + Site map, de-duplicated by method and URL, newest copy of each kept, with a response. */
     private List<HttpRequestResponse> collectCaptured(boolean inScopeOnly) {
         Map<String, HttpRequestResponse> unique = new LinkedHashMap<>();

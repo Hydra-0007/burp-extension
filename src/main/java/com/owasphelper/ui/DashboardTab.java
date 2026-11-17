@@ -14,6 +14,7 @@ import burp.api.montoya.ui.editor.HttpResponseEditor;
 import com.owasphelper.ai.AiClient;
 import com.owasphelper.ai.AiException;
 import com.owasphelper.ai.AiSettings;
+import com.owasphelper.ai.AiTasks;
 import com.owasphelper.ai.FindingPrompt;
 import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
@@ -80,6 +81,8 @@ import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -107,6 +110,10 @@ public final class DashboardTab implements FindingListener {
             + "<b>Ask AI about this finding</b>. Set up your own AI provider first with the <b>AI...</b> button.</p>";
     private static final String EXPORT_TITLE = "Export findings";
     private static final int REPEATER_TAB_NAME_LIMIT = 40;
+    /** Most findings "Review listed findings" sends to the AI in one run, to bound a slow local model. */
+    private static final int AI_REVIEW_LIMIT = 60;
+    /** Most captured requests "Find issues in captured traffic" sends to the AI in one run. */
+    private static final int AI_DISCOVER_LIMIT = 20;
 
     private final MontoyaApi api;
     private final Scope scope;
@@ -130,6 +137,10 @@ public final class DashboardTab implements FindingListener {
     private final JMenuItem sendToRepeater = new JMenuItem("Send to Repeater");
     private final JMenuItem copyUrl = new JMenuItem("Copy URL");
     private final JMenuItem askAi = new JMenuItem("Ask AI about this finding");
+    private final JMenuItem aiBuildRequest = new JMenuItem("AI: build a test request");
+    private final JMenuItem aiSendRequest = new JMenuItem("Send AI test request to Repeater");
+    /** True while a whole-list AI task (review or discovery) runs, so two don't overlap. */
+    private final AtomicBoolean aiTaskRunning = new AtomicBoolean();
     private final JButton scanCapturedButton = new JButton("Scan captured traffic");
     private final JButton crawlScanButton = new JButton("Crawl & scan site...");
     private final JLabel scanStatus = new JLabel(" ");
@@ -248,9 +259,24 @@ public final class DashboardTab implements FindingListener {
         JButton export = new JButton("Export...");
         export.setToolTipText("Save the listed findings as an HTML, CSV or JSON report");
         export.addActionListener(e -> export());
-        JButton aiButton = new JButton("AI...");
-        aiButton.setToolTipText("Configure the AI assistant (bring your own provider and API key)");
-        aiButton.addActionListener(e -> AiSettingsDialog.open(dialogParent(), aiSettings));
+        JButton aiButton = new JButton("AI \u25be");
+        aiButton.setToolTipText("AI assistant: settings, review findings, or find issues (your own provider)");
+        JPopupMenu aiMenu = new JPopupMenu();
+        JMenuItem aiSettingsItem = new JMenuItem("Settings...");
+        aiSettingsItem.setToolTipText("Choose the AI provider and model (local Ollama by default)");
+        aiSettingsItem.addActionListener(e -> AiSettingsDialog.open(dialogParent(), aiSettings));
+        JMenuItem aiReviewItem = new JMenuItem("Review listed findings");
+        aiReviewItem.setToolTipText("Ask the AI whether each listed finding is likely real or a false positive");
+        aiReviewItem.addActionListener(e -> reviewListedFindings());
+        JMenuItem aiDiscoverItem = new JMenuItem("Find issues in captured traffic");
+        aiDiscoverItem.setToolTipText("Ask the AI to read captured requests for issues the checks miss, "
+                + "including logic flaws");
+        aiDiscoverItem.addActionListener(e -> discoverFromTraffic());
+        aiMenu.add(aiSettingsItem);
+        aiMenu.addSeparator();
+        aiMenu.add(aiReviewItem);
+        aiMenu.add(aiDiscoverItem);
+        aiButton.addActionListener(e -> aiMenu.show(aiButton, 0, aiButton.getHeight()));
         JButton clear = new JButton("Clear");
         clear.setToolTipText(store.isAvailable()
                 ? "Remove every finding from the list and from the Burp project"
@@ -291,10 +317,14 @@ public final class DashboardTab implements FindingListener {
         sendToRepeater.addActionListener(e -> sendToRepeater(menuRow));
         copyUrl.addActionListener(e -> copyUrl(menuRow));
         askAi.addActionListener(e -> askAi(menuRow));
+        aiBuildRequest.addActionListener(e -> buildTestRequest(menuRow));
+        aiSendRequest.addActionListener(e -> sendAiTestRequest(menuRow));
         menu.add(sendToRepeater);
         menu.add(copyUrl);
         menu.addSeparator();
         menu.add(askAi);
+        menu.add(aiBuildRequest);
+        menu.add(aiSendRequest);
         menu.addPopupMenuListener(new PopupMenuListener() {
             @Override
             public void popupMenuWillBecomeVisible(PopupMenuEvent e) {
@@ -311,6 +341,9 @@ public final class DashboardTab implements FindingListener {
                 sendToRepeater.setEnabled(menuRow != null && hasEvidence(menuRow));
                 copyUrl.setEnabled(menuRow != null && !menuRow.url.isEmpty());
                 askAi.setEnabled(menuRow != null);
+                aiBuildRequest.setEnabled(menuRow != null && hasEvidence(menuRow));
+                aiSendRequest.setEnabled(menuRow != null && menuRow.aiTestRequest != null
+                        && hasEvidence(menuRow));
             }
 
             @Override
@@ -801,6 +834,326 @@ public final class DashboardTab implements FindingListener {
         aiOutput.setCaretPosition(0);
     }
 
+    // ---- AI tasks: review, discover, build a test request ----
+
+    /** True if an AI provider is set up; otherwise offers to open the settings and returns false. */
+    private boolean ensureAiConfigured() {
+        if (aiSettings.isConfigured()) {
+            return true;
+        }
+        int choice = JOptionPane.showConfirmDialog(dialogParent(),
+                "No AI provider is set up yet. Open AI settings now?", "AI",
+                JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (choice == JOptionPane.YES_OPTION) {
+            AiSettingsDialog.open(dialogParent(), aiSettings);
+        }
+        return false;
+    }
+
+    /** The rows currently shown, in the table's order (so the scope filter and sort are respected). */
+    private List<Row> listedRows() {
+        List<Row> rows = new ArrayList<>();
+        for (int i = 0; i < table.getRowCount(); i++) {
+            Row r = model.rowAt(table.convertRowIndexToModel(i));
+            if (r != null) {
+                rows.add(r);
+            }
+        }
+        return rows;
+    }
+
+    /** Point 1: ask the AI to triage each listed finding as likely real, likely false positive, or uncertain. */
+    private void reviewListedFindings() {
+        if (!ensureAiConfigured()) {
+            return;
+        }
+        List<Row> all = listedRows();
+        if (all.isEmpty()) {
+            JOptionPane.showMessageDialog(dialogParent(), "No findings are listed to review.", "AI review",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (!aiTaskRunning.compareAndSet(false, true)) {
+            JOptionPane.showMessageDialog(dialogParent(), "An AI task is already running. Wait for it to finish.",
+                    "AI review", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        final int cap = Math.min(all.size(), AI_REVIEW_LIMIT);
+        final List<Row> rows = new ArrayList<>(all.subList(0, cap));
+        final AiSettings.Snapshot cfg = aiSettings.snapshot();
+        final OwaspEdition labels = edition.get();
+        detailTabs.setSelectedComponent(aiScroll);
+        aiOutput.setText(wrapHtml("<p><i>Reviewing " + cap + " finding" + (cap == 1 ? "" : "s") + " with "
+                + Html.escape(cfg.model()) + "&hellip; this can be slow on a local model.</i></p>"));
+        aiOutput.setCaretPosition(0);
+        setScanStatus("AI review: 0 of " + cap + "...");
+        new SwingWorker<Void, Void>() {
+            final int[] counts = new int[AiTasks.Verdict.values().length];
+            int errors;
+
+            @Override
+            protected Void doInBackground() {
+                int done = 0;
+                for (Row row : rows) {
+                    AiTasks.Review review = null;
+                    try {
+                        review = AiTasks.review(cfg, row.finding, labels, row.host, row.url, evidence(row));
+                    } catch (AiException ex) {
+                        errors++;
+                    }
+                    done++;
+                    if (review != null) {
+                        counts[review.verdict().ordinal()]++;
+                    }
+                    final AiTasks.Review result = review;
+                    final Row target = row;
+                    final int fDone = done;
+                    SwingUtilities.invokeLater(() -> {
+                        if (result != null) {
+                            target.aiVerdict = result.verdict().label();
+                            target.aiReason = result.reason();
+                        } else {
+                            target.aiVerdict = "AI error";
+                            target.aiReason = "The AI request failed.";
+                        }
+                        int idx = model.indexOf(target);
+                        fireRowsChanged(idx, idx);
+                        setScanStatus("AI review: " + fDone + " of " + cap + "...");
+                    });
+                }
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                aiTaskRunning.set(false);
+                final int errs = errors;
+                SwingUtilities.invokeLater(() -> {
+                    renderReviewSummary(rows, cfg, counts, errs);
+                    setScanStatus("AI review complete: " + cap + " finding" + (cap == 1 ? "" : "s") + " reviewed"
+                            + (errs > 0 ? " (" + errs + " failed)" : "") + ".");
+                });
+            }
+        }.execute();
+    }
+
+    private void renderReviewSummary(List<Row> rows, AiSettings.Snapshot cfg, int[] counts, int errors) {
+        StringBuilder html = new StringBuilder();
+        html.append("<h2>AI review of ").append(rows.size()).append(" finding")
+                .append(rows.size() == 1 ? "" : "s").append("</h2><p>");
+        html.append("<b>").append(AiTasks.Verdict.LIKELY_REAL.label()).append(":</b> ")
+                .append(counts[AiTasks.Verdict.LIKELY_REAL.ordinal()]).append(" &nbsp; <b>")
+                .append(AiTasks.Verdict.LIKELY_FALSE_POSITIVE.label()).append(":</b> ")
+                .append(counts[AiTasks.Verdict.LIKELY_FALSE_POSITIVE.ordinal()]).append(" &nbsp; <b>")
+                .append(AiTasks.Verdict.UNCERTAIN.label()).append(":</b> ")
+                .append(counts[AiTasks.Verdict.UNCERTAIN.ordinal()]);
+        if (errors > 0) {
+            html.append(" &nbsp; <b>Failed:</b> ").append(errors);
+        }
+        html.append("</p><p>The <b>AI</b> column shows each verdict. Reasons:</p><ul>");
+        for (Row r : rows) {
+            if (r.aiVerdict == null) {
+                continue;
+            }
+            html.append("<li><b>").append(Html.escape(r.aiVerdict)).append("</b> &mdash; ")
+                    .append(Html.escape(r.finding.name()));
+            if (r.aiReason != null && !r.aiReason.isBlank()) {
+                html.append("<br><span style='color:#555;'>").append(Html.escape(r.aiReason)).append("</span>");
+            }
+            html.append("</li>");
+        }
+        html.append("</ul><hr><p style='color:#777;'>Generated by ").append(Html.escape(cfg.model()))
+                .append(". AI answers can be wrong; confirm findings yourself.</p>");
+        aiOutput.setText(wrapHtml(html.toString()));
+        aiOutput.setCaretPosition(0);
+    }
+
+    /** Points 2 and 3: ask the AI to read captured requests for issues the checks miss, including logic flaws. */
+    private void discoverFromTraffic() {
+        if (!ensureAiConfigured()) {
+            return;
+        }
+        if (webScanner == null) {
+            JOptionPane.showMessageDialog(dialogParent(), "Scanning is not ready yet.", "AI find issues",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        JCheckBox inScopeOnlyBox = new JCheckBox("Only requests in Burp's target scope", true);
+        Object[] message = {
+                "Send captured requests to your AI provider (local Ollama by default) to look for issues the",
+                "fixed checks miss, including possible logic/access-control flaws. Up to " + AI_DISCOVER_LIMIT
+                        + " requests are sent,",
+                "one at a time, so this can be slow. Leads are added to the list tagged [AI] and marked tentative.",
+                " ",
+                inScopeOnlyBox
+        };
+        if (JOptionPane.showConfirmDialog(dialogParent(), message, "AI: find issues in captured traffic",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE) != JOptionPane.OK_OPTION) {
+            return;
+        }
+        if (!aiTaskRunning.compareAndSet(false, true)) {
+            JOptionPane.showMessageDialog(dialogParent(), "An AI task is already running. Wait for it to finish.",
+                    "AI find issues", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        final List<HttpRequestResponse> items =
+                webScanner.capturedTraffic(inScopeOnlyBox.isSelected(), AI_DISCOVER_LIMIT);
+        if (items.isEmpty()) {
+            aiTaskRunning.set(false);
+            JOptionPane.showMessageDialog(dialogParent(), "No captured traffic to review.", "AI find issues",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        final AiSettings.Snapshot cfg = aiSettings.snapshot();
+        final AtomicInteger added = new AtomicInteger();
+        detailTabs.setSelectedComponent(aiScroll);
+        aiOutput.setText(wrapHtml("<p><i>Reviewing " + items.size() + " request" + (items.size() == 1 ? "" : "s")
+                + " with " + Html.escape(cfg.model()) + "&hellip;</i></p>"));
+        aiOutput.setCaretPosition(0);
+        setScanStatus("AI scan: 0 of " + items.size() + "...");
+        new SwingWorker<Void, Void>() {
+            int errors;
+
+            @Override
+            protected Void doInBackground() {
+                int done = 0;
+                for (HttpRequestResponse rr : items) {
+                    try {
+                        for (AiTasks.Lead lead : AiTasks.discover(cfg, rr)) {
+                            onFinding(AiTasks.toFinding(lead), hostOf(rr), urlOf(rr), rr);
+                            added.incrementAndGet();
+                        }
+                    } catch (AiException ex) {
+                        errors++;
+                    }
+                    done++;
+                    final int fDone = done;
+                    SwingUtilities.invokeLater(() -> setScanStatus("AI scan: " + fDone + " of " + items.size()
+                            + "...  leads: " + added.get()));
+                }
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                aiTaskRunning.set(false);
+                final int errs = errors;
+                SwingUtilities.invokeLater(() -> {
+                    int n = added.get();
+                    aiOutput.setText(wrapHtml("<h2>AI review of captured traffic</h2><p>Reviewed " + items.size()
+                            + " request" + (items.size() == 1 ? "" : "s") + " and added <b>" + n + "</b> lead"
+                            + (n == 1 ? "" : "s") + " to the list"
+                            + (errs > 0 ? " (" + errs + " request" + (errs == 1 ? "" : "s") + " failed)" : "")
+                            + ".</p><p style='color:#777;'>Leads are tagged <code>[AI]</code> and are tentative; "
+                            + "confirm each one yourself.</p>"));
+                    aiOutput.setCaretPosition(0);
+                    setScanStatus("AI scan complete: " + n + " lead" + (n == 1 ? "" : "s") + " added.");
+                });
+            }
+        }.execute();
+    }
+
+    /** Point 4: ask the AI to build a raw HTTP request that would confirm the selected finding. */
+    private void buildTestRequest(Row row) {
+        if (row == null || !ensureAiConfigured()) {
+            return;
+        }
+        final HttpRequestResponse ev = evidence(row);
+        if (ev == null || ev.request() == null) {
+            JOptionPane.showMessageDialog(dialogParent(), "This finding has no saved request to base a test on.",
+                    "AI test request", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        final Row target = row;
+        final OwaspFinding finding = row.finding;
+        final String host = row.host;
+        final String url = row.url;
+        final OwaspEdition labels = edition.get();
+        final AiSettings.Snapshot cfg = aiSettings.snapshot();
+        detailTabs.setSelectedComponent(aiScroll);
+        aiOutput.setText(wrapHtml("<h2>" + Html.escape(finding.name()) + "</h2><p><i>Building a test request with "
+                + Html.escape(cfg.model()) + "&hellip;</i></p>"));
+        aiOutput.setCaretPosition(0);
+        new SwingWorker<String, Void>() {
+            @Override
+            protected String doInBackground() throws AiException {
+                return AiTasks.testRequest(cfg, finding, labels, host, url, ev);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    String request = get();
+                    target.aiTestRequest = request;
+                    String html = "<h2>" + Html.escape(finding.name()) + "</h2>"
+                            + "<p>Suggested request to confirm this finding. Right-click the finding and choose "
+                            + "<b>Send AI test request to Repeater</b> to open it there.</p>"
+                            + "<pre style='white-space:pre-wrap; background:#f3f3f3; padding:6px;'>"
+                            + Html.escape(request) + "</pre>"
+                            + "<hr><p style='color:#777;'>Generated by " + Html.escape(cfg.model())
+                            + ". Review it before sending, and only test targets you are authorized to test.</p>";
+                    aiOutput.setText(wrapHtml(html));
+                    aiOutput.setCaretPosition(0);
+                } catch (CancellationException ignored) {
+                    // superseded
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    String msg = cause == null ? e.toString()
+                            : (cause.getMessage() == null ? cause.toString() : cause.getMessage());
+                    aiOutput.setText(wrapHtml("<h2>" + Html.escape(finding.name())
+                            + "</h2><p style='color:#c62828;'><b>Could not build a test request.</b></p><p>"
+                            + Html.escape(msg) + "</p>"));
+                    aiOutput.setCaretPosition(0);
+                }
+            }
+        }.execute();
+    }
+
+    /** Point 4: send the request the AI built for a finding to Burp's Repeater. */
+    private void sendAiTestRequest(Row row) {
+        if (row == null || row.aiTestRequest == null || row.aiTestRequest.isBlank()) {
+            JOptionPane.showMessageDialog(dialogParent(), "Build a test request first (AI: build a test request).",
+                    "Send AI test request", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        HttpRequestResponse ev = evidence(row);
+        if (ev == null || ev.httpService() == null) {
+            JOptionPane.showMessageDialog(dialogParent(),
+                    "No target service is known for this finding, so the request can't be sent.",
+                    "Send AI test request", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        try {
+            HttpRequest request = HttpRequest.httpRequest(ev.httpService(), row.aiTestRequest);
+            String name = row.finding.name();
+            if (name.length() > REPEATER_TAB_NAME_LIMIT - 4) {
+                name = name.substring(0, REPEATER_TAB_NAME_LIMIT - 7) + "...";
+            }
+            api.repeater().sendToRepeater(request, "AI " + name);
+        } catch (RuntimeException e) {
+            JOptionPane.showMessageDialog(dialogParent(), "Could not build the request to send: " + e.getMessage(),
+                    "Send AI test request", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private static String hostOf(HttpRequestResponse rr) {
+        try {
+            return rr.httpService() != null ? rr.httpService().host() : "";
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private static String urlOf(HttpRequestResponse rr) {
+        try {
+            return rr.request() != null && rr.request().url() != null ? rr.request().url() : "";
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
     // ---- export ----
 
     private void export() {
@@ -964,6 +1317,11 @@ public final class DashboardTab implements FindingListener {
         boolean evidenceInProject;
         /** Burp's scope result for {@link #url}; null until checked, and again after a scope change. */
         Boolean inScope;
+        /** The AI triage verdict and reason from "Review listed findings"; in memory only, not saved. */
+        String aiVerdict;
+        String aiReason;
+        /** The last raw request the AI built for this finding, for "Send AI test request to Repeater". */
+        String aiTestRequest;
 
         Row(String id, OffsetDateTime firstSeen, OwaspFinding finding, String host, String url,
             HttpRequestResponse evidence) {
@@ -978,7 +1336,7 @@ public final class DashboardTab implements FindingListener {
 
     @SuppressWarnings("serial") // UI model is never serialized
     private static final class FindingTableModel extends AbstractTableModel {
-        private final String[] columns = {"Time", "Severity", "OWASP", "Issue", "Host", "URL"};
+        private final String[] columns = {"Time", "Severity", "AI", "OWASP", "Issue", "Host", "URL"};
         private final List<Row> data = new ArrayList<>();
         private final transient Supplier<OwaspEdition> edition;
 
@@ -1045,12 +1403,14 @@ public final class DashboardTab implements FindingListener {
                 case 1:
                     return row.finding.severity().name();
                 case 2:
-                    return row.finding.category().code(edition.get());
+                    return row.aiVerdict == null ? "" : row.aiVerdict;
                 case 3:
-                    return row.finding.name();
+                    return row.finding.category().code(edition.get());
                 case 4:
-                    return row.host;
+                    return row.finding.name();
                 case 5:
+                    return row.host;
+                case 6:
                     return row.url;
                 default:
                     return "";
