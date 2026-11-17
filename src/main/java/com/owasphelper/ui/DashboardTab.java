@@ -21,6 +21,7 @@ import com.owasphelper.report.ReportEntry;
 import com.owasphelper.report.ReportFormat;
 import com.owasphelper.report.ReportWriter;
 import com.owasphelper.scan.FindingListener;
+import com.owasphelper.scan.WebsiteScanner;
 import com.owasphelper.settings.EditionSetting;
 import com.owasphelper.store.FindingStore;
 import com.owasphelper.store.SavedFinding;
@@ -30,6 +31,7 @@ import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.ButtonGroup;
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
 import javax.swing.JEditorPane;
 import javax.swing.JFileChooser;
@@ -42,6 +44,7 @@ import javax.swing.JScrollPane;
 import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
+import javax.swing.JTextField;
 import javax.swing.JToggleButton;
 import javax.swing.ListSelectionModel;
 import javax.swing.RowFilter;
@@ -127,6 +130,11 @@ public final class DashboardTab implements FindingListener {
     private final JMenuItem sendToRepeater = new JMenuItem("Send to Repeater");
     private final JMenuItem copyUrl = new JMenuItem("Copy URL");
     private final JMenuItem askAi = new JMenuItem("Ask AI about this finding");
+    private final JButton scanCapturedButton = new JButton("Scan captured traffic");
+    private final JButton crawlScanButton = new JButton("Crawl & scan site...");
+    private final JLabel scanStatus = new JLabel(" ");
+    /** Runs the on-demand scans; set by {@link #enableScanning} once the checks exist. */
+    private WebsiteScanner webScanner;
     private SwingWorker<String, Void> aiWorker;
     private final Map<String, Row> rowsByKey = new HashMap<>();
     /**
@@ -227,6 +235,16 @@ public final class DashboardTab implements FindingListener {
         filterButtons.add(inScopeButton);
         filterButtons.add(allButton);
 
+        // On-demand scanning. Disabled until enableScanning() wires the checks in; the crawl button then
+        // stays disabled in Burp Community, which has no scanner.
+        scanCapturedButton.setEnabled(false);
+        scanCapturedButton.setToolTipText(
+                "Re-run the checks over traffic Burp already captured. Sends nothing to the target.");
+        scanCapturedButton.addActionListener(e -> scanCaptured());
+        crawlScanButton.setEnabled(false);
+        crawlScanButton.setToolTipText("Crawl and scan a whole site (Burp Professional)");
+        crawlScanButton.addActionListener(e -> crawlScanSite());
+
         JButton export = new JButton("Export...");
         export.setToolTipText("Save the listed findings as an HTML, CSV or JSON report");
         export.addActionListener(e -> export());
@@ -246,6 +264,10 @@ public final class DashboardTab implements FindingListener {
         buttons.add(Box.createHorizontalStrut(6));
         buttons.add(allButton);
         buttons.add(Box.createHorizontalStrut(12));
+        buttons.add(scanCapturedButton);
+        buttons.add(Box.createHorizontalStrut(6));
+        buttons.add(crawlScanButton);
+        buttons.add(Box.createHorizontalStrut(12));
         buttons.add(export);
         buttons.add(Box.createHorizontalStrut(6));
         buttons.add(aiButton);
@@ -255,7 +277,13 @@ public final class DashboardTab implements FindingListener {
         JPanel top = new JPanel(new BorderLayout(8, 0));
         top.add(summary, BorderLayout.CENTER);
         top.add(buttons, BorderLayout.EAST);
-        return top;
+
+        // A second line under the toolbar for on-demand scan progress; blank when idle.
+        scanStatus.setForeground(new java.awt.Color(0x55, 0x55, 0x55));
+        JPanel north = new JPanel(new BorderLayout(0, 4));
+        north.add(top, BorderLayout.CENTER);
+        north.add(scanStatus, BorderLayout.SOUTH);
+        return north;
     }
 
     private JPopupMenu rowMenu() {
@@ -296,6 +324,115 @@ public final class DashboardTab implements FindingListener {
             }
         });
         return menu;
+    }
+
+    // ---- on-demand scanning ----
+
+    /**
+     * Enables the scan buttons once the checks exist. "Scan captured traffic" works in every edition; the
+     * crawl/audit button is enabled only when Burp has a scanner (Burp Professional).
+     *
+     * @param scanner        runs the scans
+     * @param crawlAvailable whether Burp's crawler and active audit are available (Burp Professional)
+     */
+    public void enableScanning(WebsiteScanner scanner, boolean crawlAvailable) {
+        this.webScanner = scanner;
+        SwingUtilities.invokeLater(() -> {
+            scanCapturedButton.setEnabled(true);
+            crawlScanButton.setEnabled(crawlAvailable);
+            if (!crawlAvailable) {
+                crawlScanButton.setToolTipText("Crawl and scan a whole site. Needs Burp Professional's scanner; "
+                        + "Burp Community has none.");
+            }
+        });
+    }
+
+    /** Option A: re-run the passive checks over the traffic Burp already captured. Sends no new requests. */
+    private void scanCaptured() {
+        if (webScanner == null) {
+            return;
+        }
+        if (webScanner.isBusy()) {
+            JOptionPane.showMessageDialog(dialogParent(), "A scan is already running. Wait for it to finish.",
+                    "Scan captured traffic", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        JCheckBox inScopeOnlyBox = new JCheckBox("Only requests in Burp's target scope", true);
+        Object[] message = {
+                "Re-run the passive checks over all HTTP traffic Burp has already captured",
+                "(Proxy history and Site map). No new requests are sent to the target.",
+                " ",
+                inScopeOnlyBox
+        };
+        int choice = JOptionPane.showConfirmDialog(dialogParent(), message, "Scan captured traffic",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) {
+            return;
+        }
+        scanCapturedButton.setEnabled(false);
+        setScanStatus("Scanning captured traffic...");
+        webScanner.rescanCaptured(inScopeOnlyBox.isSelected(), uiProgress(scanCapturedButton));
+    }
+
+    /** Option B: ask Burp to crawl, and optionally actively audit, a site. Burp Professional only. */
+    private void crawlScanSite() {
+        if (webScanner == null) {
+            return;
+        }
+        JTextField urlField = new JTextField(webScanner.suggestSeedUrl(), 28);
+        JCheckBox activeBox = new JCheckBox("Also actively audit (sends attack payloads)");
+        Object[] message = {
+                "Burp will crawl the site from this URL and run the checks on every page it finds.",
+                "Only scan targets you own or are authorized to test.",
+                " ",
+                "Start URL:",
+                urlField,
+                activeBox
+        };
+        int choice = JOptionPane.showConfirmDialog(dialogParent(), message, "Crawl & scan site",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) {
+            return;
+        }
+        String url = urlField.getText() == null ? "" : urlField.getText().trim();
+        if (url.isEmpty()) {
+            JOptionPane.showMessageDialog(dialogParent(), "Enter a start URL.", "Crawl & scan site",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        boolean active = activeBox.isSelected();
+        if (active && JOptionPane.showConfirmDialog(dialogParent(),
+                "Active auditing sends real attack payloads to:\n" + url
+                        + "\n\nOnly continue if you are authorized to test this target. Start the active scan?",
+                "Confirm active scan", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE)
+                != JOptionPane.YES_OPTION) {
+            return;
+        }
+        crawlScanButton.setEnabled(false);
+        setScanStatus("Starting scan...");
+        webScanner.crawlAndAudit(url, active, uiProgress(crawlScanButton));
+    }
+
+    /** Bridges a scan's progress to the status line and re-enables its button when it finishes. */
+    private WebsiteScanner.Progress uiProgress(JButton toReenable) {
+        return new WebsiteScanner.Progress() {
+            @Override
+            public void update(String message) {
+                setScanStatus(message);
+            }
+
+            @Override
+            public void done(String message) {
+                SwingUtilities.invokeLater(() -> {
+                    scanStatus.setText(message);
+                    toReenable.setEnabled(true);
+                });
+            }
+        };
+    }
+
+    private void setScanStatus(String text) {
+        SwingUtilities.invokeLater(() -> scanStatus.setText(text == null || text.isEmpty() ? " " : text));
     }
 
     // ---- findings ----

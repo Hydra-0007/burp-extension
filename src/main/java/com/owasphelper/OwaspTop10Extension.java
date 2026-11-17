@@ -10,6 +10,7 @@ import com.owasphelper.scan.Checks;
 import com.owasphelper.scan.CommunityTrafficScanner;
 import com.owasphelper.scan.OwaspPassiveScanCheck;
 import com.owasphelper.scan.ScanCheckRegistration;
+import com.owasphelper.scan.WebsiteScanner;
 import com.owasphelper.ai.AiSettings;
 import com.owasphelper.scan.checks.ActiveReflectedXssCheck;
 import com.owasphelper.settings.EditionSetting;
@@ -49,6 +50,13 @@ public class OwaspTop10Extension implements BurpExtension {
         api.userInterface().registerSuiteTab("OWASP Top 10", dashboard.getUiComponent());
 
         OwaspPassiveScanCheck passiveCheck = new OwaspPassiveScanCheck(checks, dashboard, logging, edition);
+
+        // On-demand scanning from the dashboard buttons. "Scan captured traffic" works everywhere; the
+        // crawl/active-audit button needs Burp's scanner, so it is offered in Burp Professional only.
+        WebsiteScanner websiteScanner = new WebsiteScanner(api, passiveCheck, logging);
+        api.extension().registerUnloadingHandler(websiteScanner::close);
+        dashboard.enableScanning(websiteScanner, !community);
+
         String scanner;
         if (community) {
             CommunityTrafficScanner.start(api, passiveCheck);
@@ -79,6 +87,10 @@ public class OwaspTop10Extension implements BurpExtension {
             logging.logToOutput("Saved findings: " + restored + " restored from the project. New findings are "
                     + "saved in the project as they are found.");
         }
+        logging.logToOutput("On-demand scan: 'Scan captured traffic' re-checks Burp's history and site map"
+                + (community
+                ? "." // Community has no scanner
+                : ", and 'Crawl & scan site' runs Burp's crawler and active audit."));
         logging.logToOutput("Passive checks: " + checks.size());
         for (Check c : checks) {
             logging.logToOutput("  - " + c.id());
