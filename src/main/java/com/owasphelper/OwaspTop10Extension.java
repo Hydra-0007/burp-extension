@@ -4,6 +4,7 @@ import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.core.BurpSuiteEdition;
 import burp.api.montoya.logging.Logging;
+import burp.api.montoya.persistence.PersistedObject;
 import com.owasphelper.scan.Check;
 import com.owasphelper.scan.Checks;
 import com.owasphelper.scan.CommunityTrafficScanner;
@@ -12,14 +13,15 @@ import com.owasphelper.scan.ScanCheckRegistration;
 import com.owasphelper.ai.AiSettings;
 import com.owasphelper.scan.checks.ActiveReflectedXssCheck;
 import com.owasphelper.settings.EditionSetting;
+import com.owasphelper.store.FindingStore;
 import com.owasphelper.ui.DashboardTab;
 
 import java.util.List;
 
 /**
  * Entry point. Registers checks for selected OWASP Top 10 categories and a dashboard suite tab that
- * lists findings live. Burp Pro runs the checks through its scanner; Burp Community has no scanner, so
- * there the passive checks run on Proxy and Repeater traffic instead.
+ * lists findings live and saves them in the Burp project. Burp Pro runs the checks through its scanner;
+ * Burp Community has no scanner, so there the passive checks run on Proxy and Repeater traffic instead.
  */
 public class OwaspTop10Extension implements BurpExtension {
 
@@ -27,19 +29,26 @@ public class OwaspTop10Extension implements BurpExtension {
 
     @Override
     public void initialize(MontoyaApi api) {
+        // First: Burp files the extension's project data under this name.
         api.extension().setName(NAME);
         Logging logging = api.logging();
 
         List<Check> checks = Checks.all();
         EditionSetting edition = new EditionSetting(api.persistence().preferences());
         AiSettings aiSettings = new AiSettings(api.persistence().preferences());
+        BurpSuiteEdition burpEdition = burpEdition(api);
+        boolean community = burpEdition == BurpSuiteEdition.COMMUNITY_EDITION;
+        // Burp Community has no project files, and copies kept in its in-memory project would only use
+        // memory, so findings are saved in Burp Pro only.
+        FindingStore store = new FindingStore(community ? null : projectData(api), logging);
+        api.extension().registerUnloadingHandler(store::close);
 
-        DashboardTab dashboard = new DashboardTab(api, edition, aiSettings);
+        DashboardTab dashboard = new DashboardTab(api, edition, aiSettings, store);
+        // Before the checks are registered, so the saved findings are listed before new ones arrive.
+        int restored = dashboard.restoreSavedFindings();
         api.userInterface().registerSuiteTab("OWASP Top 10", dashboard.getUiComponent());
 
         OwaspPassiveScanCheck passiveCheck = new OwaspPassiveScanCheck(checks, dashboard, logging, edition);
-        BurpSuiteEdition burpEdition = burpEdition(api);
-        boolean community = burpEdition == BurpSuiteEdition.COMMUNITY_EDITION;
         String scanner;
         if (community) {
             CommunityTrafficScanner.start(api, passiveCheck);
@@ -60,6 +69,16 @@ public class OwaspTop10Extension implements BurpExtension {
         logging.logToOutput("AI assistant: " + (aiSettings.isEnabled()
                 ? "on, using " + aiSettings.describe()
                 : "off. Turn it on with the 'AI...' button on the 'OWASP Top 10' tab."));
+        if (community) {
+            logging.logToOutput("Saved findings: none. Burp Community has no project files, so the list starts "
+                    + "empty each time the extension loads. Export a report to keep it.");
+        } else if (!store.isAvailable()) {
+            logging.logToOutput("Saved findings: none. Burp's project storage is unavailable, so the list starts "
+                    + "empty each time the extension loads.");
+        } else {
+            logging.logToOutput("Saved findings: " + restored + " restored from the project. New findings are "
+                    + "saved in the project as they are found.");
+        }
         logging.logToOutput("Passive checks: " + checks.size());
         for (Check c : checks) {
             logging.logToOutput("  - " + c.id());
@@ -82,6 +101,16 @@ public class OwaspTop10Extension implements BurpExtension {
         try {
             return api.burpSuite().version().edition();
         } catch (RuntimeException | LinkageError e) {
+            return null;
+        }
+    }
+
+    /** The extension's data in the Burp project, or null if Burp can't provide it. */
+    private static PersistedObject projectData(MontoyaApi api) {
+        try {
+            return api.persistence().extensionData();
+        } catch (RuntimeException | LinkageError e) {
+            api.logging().logToError("OWASP Top 10 Helper can't save findings in the Burp project: " + e);
             return null;
         }
     }
