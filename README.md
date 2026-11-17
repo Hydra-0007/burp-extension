@@ -182,9 +182,10 @@ Right-click a row for:
   **AI analysis** tab (see [AI assistant](#ai-assistant-optional)).
 
 The toolbar has the OWASP edition drop-down (see [OWASP Top 10 edition](#owasp-top-10-edition)), the two scope
-filter buttons described below, **Export...** (see [Exporting a report](#exporting-a-report)), **AI...**
-(see [AI assistant](#ai-assistant-optional)), and **Clear**, which asks for confirmation and then removes every
-finding from the list and, in Burp Pro, from the project.
+filter buttons described below, **Scan captured traffic** and **Crawl & scan site...** (see
+[Scanning on demand](#scanning-on-demand)), **Export...** (see [Exporting a report](#exporting-a-report)),
+**AI...** (see [AI assistant](#ai-assistant-optional)), and **Clear**, which asks for confirmation and then
+removes every finding from the list and, in Burp Pro, from the project.
 
 Two buttons filter the list by Burp's target scope:
 
@@ -196,6 +197,34 @@ Two buttons filter the list by Burp's target scope:
 The list updates as soon as you change the scope. If a finding listed once per host was first seen on an
 out-of-scope URL, such as the `http://` redirect of an in-scope `https://` site, the row switches to the
 next in-scope URL where the same finding turns up, so the filter doesn't hide it.
+
+### Scanning on demand
+
+Normally findings appear as you browse. Two toolbar buttons let you start a scan yourself instead of waiting
+for live traffic. A status line under the toolbar shows progress.
+
+**Scan captured traffic** (all editions) re-runs the passive checks over everything Burp has already captured,
+its **Proxy history** and **Site map**, including pages you visited before loading the extension. It sends
+**no new requests** to the target, so it is safe to run any time. A dialog lets you limit it to Burp's target
+scope (on by default). New findings are added to the list; anything already listed is not duplicated. This is
+the same as selecting requests in Burp and choosing **Do passive scan**, but it also works in Burp Community,
+which has no such menu.
+
+**Crawl & scan site...** (Burp Professional only) hands a start URL to Burp's own scanner:
+
+- Burp **crawls** the site from that URL, visiting pages and following links, and the passive checks run on
+  everything it finds.
+- Tick **Also actively audit** to additionally run an **active** scan, which sends real attack payloads
+  (SQL-injection probes, the reflected-XSS canary, and Burp's own active checks) against the start URL and the
+  in-scope site map. A second confirmation is required, because this attacks the target.
+
+Both crawling and active auditing send traffic to the site, so the button is disabled in Burp Community (no
+scanner) and both actions warn you to only scan targets you are authorized to test. Burp runs the crawl and
+audit in its own task engine: watch progress on Burp's **Dashboard**, and findings arrive in the **OWASP Top
+10** tab and the **Issues** list as the scan proceeds.
+
+> This extension's checks look for indicators in traffic. They do not find logic flaws such as broken access
+> control (IDOR), authentication bypass or privilege escalation. Test those by hand in Repeater and Intruder.
 
 ### Saved with the project
 
@@ -323,6 +352,7 @@ src/main/java/com/owasphelper/
 │   ├── CheckContext.java             # parsed request/response shared across checks
 │   ├── FindingListener.java          # bridge to the UI
 │   ├── OwaspPassiveScanCheck.java    # runs every check -> AuditIssues + dashboard
+│   ├── WebsiteScanner.java           # on-demand scans: re-check captured traffic; crawl/audit a site (Pro)
 │   ├── CommunityTrafficScanner.java  # Burp Community: runs the checks on Proxy and Repeater traffic
 │   ├── ScanCheckRegistration.java    # picks the scanner API the running Burp has
 │   ├── ModernScanChecks.java         # Burp 2025.6+ PassiveScanCheck / ActiveScanCheck adapters
