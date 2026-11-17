@@ -22,6 +22,8 @@ import com.owasphelper.report.ReportFormat;
 import com.owasphelper.report.ReportWriter;
 import com.owasphelper.scan.FindingListener;
 import com.owasphelper.settings.EditionSetting;
+import com.owasphelper.store.FindingStore;
+import com.owasphelper.store.SavedFinding;
 import com.owasphelper.util.Html;
 
 import javax.swing.BorderFactory;
@@ -87,6 +89,10 @@ import java.util.function.Supplier;
  * Repeater. Toolbar controls pick the OWASP Top 10 edition, filter the list by Burp's target scope,
  * and export the listed findings as a report.</p>
  *
+ * <p>Every row is also saved in the Burp project through a {@link FindingStore}, so the list comes back
+ * when the project is reopened. Rows restored that way read their request and response from the project
+ * only when they are needed.</p>
+ *
  * <p>All model mutations happen on the Swing event dispatch thread (EDT).</p>
  */
 public final class DashboardTab implements FindingListener {
@@ -103,6 +109,7 @@ public final class DashboardTab implements FindingListener {
     private final Scope scope;
     private final EditionSetting edition;
     private final AiSettings aiSettings;
+    private final FindingStore store;
     private final JPanel root;
     private final FindingTableModel model;
     private final TableRowSorter<FindingTableModel> sorter;
@@ -122,7 +129,10 @@ public final class DashboardTab implements FindingListener {
     private final JMenuItem askAi = new JMenuItem("Ask AI about this finding");
     private SwingWorker<String, Void> aiWorker;
     private final Map<String, Row> rowsByKey = new HashMap<>();
-    /** Rows whose first sighting has been copied to disk. Updated by the scanner threads, so concurrent. */
+    /**
+     * Rows whose evidence is already on disk: first sightings copied to a temp file, and rows restored from
+     * the project. Updated by the scanner threads, so concurrent.
+     */
     private final Set<String> keysWithStoredEvidence = ConcurrentHashMap.newKeySet();
     private boolean inScopeOnly;
     /** The row the open right-click menu acts on. */
@@ -132,12 +142,14 @@ public final class DashboardTab implements FindingListener {
      * @param api        Burp's API, for the target scope, message viewers, Repeater and dialog parent
      * @param edition    the OWASP Top 10 edition to label findings with
      * @param aiSettings the user's own AI provider configuration for the "Ask AI" action
+     * @param store      saves the rows in the Burp project; see {@link #restoreSavedFindings()}
      */
-    public DashboardTab(MontoyaApi api, EditionSetting edition, AiSettings aiSettings) {
+    public DashboardTab(MontoyaApi api, EditionSetting edition, AiSettings aiSettings, FindingStore store) {
         this.api = Objects.requireNonNull(api, "api");
         this.scope = api.scope();
         this.edition = Objects.requireNonNull(edition, "edition");
         this.aiSettings = Objects.requireNonNull(aiSettings, "aiSettings");
+        this.store = Objects.requireNonNull(store, "store");
         this.model = new FindingTableModel(edition);
         this.sorter = new TableRowSorter<>(model);
         this.inScopeFilter = new RowFilter<>() {
@@ -222,6 +234,9 @@ public final class DashboardTab implements FindingListener {
         aiButton.setToolTipText("Configure the AI assistant (bring your own provider and API key)");
         aiButton.addActionListener(e -> AiSettingsDialog.open(dialogParent(), aiSettings));
         JButton clear = new JButton("Clear");
+        clear.setToolTipText(store.isAvailable()
+                ? "Remove every finding from the list and from the Burp project"
+                : "Remove every finding from the list");
         clear.addActionListener(e -> clear());
 
         Box buttons = Box.createHorizontalBox();
@@ -265,7 +280,7 @@ public final class DashboardTab implements FindingListener {
                     }
                     menuRow = viewRow >= 0 ? selectedRow() : null;
                 }
-                sendToRepeater.setEnabled(menuRow != null && menuRow.evidence != null);
+                sendToRepeater.setEnabled(menuRow != null && hasEvidence(menuRow));
                 copyUrl.setEnabled(menuRow != null && !menuRow.url.isEmpty());
                 askAi.setEnabled(menuRow != null);
             }
@@ -285,12 +300,49 @@ public final class DashboardTab implements FindingListener {
 
     // ---- findings ----
 
+    /**
+     * Lists the findings saved in the Burp project, for example when Burp reopens it. Call this once, before
+     * any scan check is registered, so the saved rows are in place before new findings arrive. It reads the
+     * project on the calling thread and adds the rows on the EDT.
+     *
+     * @return how many saved findings are listed
+     */
+    public int restoreSavedFindings() {
+        Map<String, SavedFinding> byKey = new LinkedHashMap<>();
+        for (SavedFinding saved : store.loadAll()) {
+            if (byKey.putIfAbsent(rowKey(saved.finding(), saved.host(), saved.url()), saved) != null) {
+                store.delete(saved.id()); // a second copy of a row that is already listed
+            }
+        }
+        // Before any new finding arrives, so a later sighting of a restored row isn't copied to disk again.
+        keysWithStoredEvidence.addAll(byKey.keySet());
+        SwingUtilities.invokeLater(() -> {
+            List<Row> rows = new ArrayList<>(byKey.size());
+            for (Map.Entry<String, SavedFinding> e : byKey.entrySet()) {
+                SavedFinding saved = e.getValue();
+                Row listed = rowsByKey.get(e.getKey());
+                if (listed != null) {
+                    if (!listed.id.equals(saved.id())) {
+                        store.delete(saved.id()); // a new finding got here first and is saved under its own id
+                    }
+                    continue;
+                }
+                Row row = new Row(saved.id(), saved.firstSeen(), saved.finding(), saved.host(), saved.url(), null);
+                row.evidenceInProject = saved.hasEvidence();
+                rowsByKey.put(e.getKey(), row);
+                rows.add(row);
+            }
+            model.addAll(rows);
+            updateSummary();
+        });
+        return byKey.size();
+    }
+
     @Override
     public void onFinding(OwaspFinding finding, String host, String url, HttpRequestResponse evidence) {
         final String safeHost = host == null ? "" : host;
         final String safeUrl = url == null ? "" : url;
-        final String place = finding.endpointSpecific() ? withoutQuery(safeUrl) : "";
-        final String key = safeHost + "|" + place + "|" + finding.category().name() + "|" + finding.name();
+        final String key = rowKey(finding, safeHost, safeUrl);
         // PortSwigger asks extensions to keep long-lived messages in temp files, not memory. Only a row's
         // first sighting needs a copy; later sightings are nearly always duplicates and are dropped.
         // This runs on the scanner's thread, which keeps the disk write off the EDT.
@@ -300,10 +352,11 @@ public final class DashboardTab implements FindingListener {
         SwingUtilities.invokeLater(() -> {
             Row existing = rowsByKey.get(key);
             if (existing == null) {
-                Row row = new Row(seen, finding, safeHost, safeUrl, kept);
+                Row row = new Row(FindingStore.newId(), seen, finding, safeHost, safeUrl, kept);
                 rowsByKey.put(key, row);
                 model.add(row);
                 updateSummary();
+                save(row);
             } else if (!existing.url.equals(safeUrl) && !inScope(existing) && isInScope(safeUrl)) {
                 // The row was first seen on an out-of-scope URL (for example the http:// redirect of an
                 // in-scope https:// site) and now turns up on an in-scope one. Show that sighting instead,
@@ -311,7 +364,9 @@ public final class DashboardTab implements FindingListener {
                 existing.finding = finding;
                 existing.url = safeUrl;
                 existing.evidence = kept;
+                existing.evidenceInProject = false; // save() replaces the project's copy with this one
                 existing.inScope = Boolean.TRUE;
+                save(existing);
                 int index = model.indexOf(existing);
                 fireRowsChanged(index, index);
                 refilter();
@@ -329,6 +384,20 @@ public final class DashboardTab implements FindingListener {
         } catch (RuntimeException e) {
             return evidence; // for example no space for temp files: keep it in memory instead
         }
+    }
+
+    /**
+     * The row a finding is listed in: one per host, category and issue name, and for endpoint-specific
+     * findings one per URL path as well.
+     */
+    private static String rowKey(OwaspFinding finding, String host, String url) {
+        String place = finding.endpointSpecific() ? withoutQuery(url) : "";
+        return host + "|" + place + "|" + finding.category().name() + "|" + finding.name();
+    }
+
+    /** Saves the row in the Burp project, in the background, so it is listed again after a restart. */
+    private void save(Row row) {
+        store.save(row.id, row.firstSeen, row.host, row.url, row.finding, row.evidence);
     }
 
     /**
@@ -410,14 +479,26 @@ public final class DashboardTab implements FindingListener {
         }
     }
 
+    /** Empties the list and deletes the saved findings from the project, after asking. Runs on the EDT. */
     private void clear() {
-        SwingUtilities.invokeLater(() -> {
-            rowsByKey.clear();
-            keysWithStoredEvidence.clear();
-            model.clear();
-            showDetails();
-            updateSummary();
-        });
+        int total = model.getRowCount();
+        if (total == 0) {
+            return;
+        }
+        int choice = JOptionPane.showConfirmDialog(dialogParent(),
+                "Remove all " + total + (total == 1 ? " finding" : " findings")
+                        + (store.isAvailable() ? " from the list and from the Burp project?" : " from the list?")
+                        + "\nThis can't be undone.",
+                "Clear findings", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (choice != JOptionPane.YES_OPTION) {
+            return;
+        }
+        rowsByKey.clear();
+        keysWithStoredEvidence.clear();
+        model.clear();
+        showDetails();
+        updateSummary();
+        store.deleteAll();
     }
 
     // ---- details, Repeater and clipboard ----
@@ -447,7 +528,22 @@ public final class DashboardTab implements FindingListener {
                 + "<h3>Background</h3>" + f.category().background();
         advisory.setText(wrapHtml(html));
         advisory.setCaretPosition(0);
-        showMessages(r.evidence, f);
+        showMessages(evidence(r), f);
+    }
+
+    /**
+     * The row's request and response, or null. A restored row reads them from the project each time instead
+     * of keeping them in memory.
+     */
+    private HttpRequestResponse evidence(Row row) {
+        if (row.evidence == null && row.evidenceInProject) {
+            return store.loadEvidence(row.id);
+        }
+        return row.evidence;
+    }
+
+    private static boolean hasEvidence(Row row) {
+        return row.evidence != null || row.evidenceInProject;
     }
 
     /** Shows the evidence in the Request and Response tabs, highlighting what the finding points at. */
@@ -474,14 +570,15 @@ public final class DashboardTab implements FindingListener {
     }
 
     private void sendToRepeater(Row row) {
-        if (row == null || row.evidence == null) {
+        HttpRequestResponse evidence = row == null ? null : evidence(row);
+        if (evidence == null || evidence.request() == null) {
             return;
         }
         String name = row.finding.name();
         if (name.length() > REPEATER_TAB_NAME_LIMIT) {
             name = name.substring(0, REPEATER_TAB_NAME_LIMIT - 3) + "...";
         }
-        api.repeater().sendToRepeater(row.evidence.request(), name);
+        api.repeater().sendToRepeater(evidence.request(), name);
     }
 
     private void copyUrl(Row row) {
@@ -519,7 +616,7 @@ public final class DashboardTab implements FindingListener {
         final OwaspFinding finding = row.finding;
         final String host = row.host;
         final String url = row.url;
-        final HttpRequestResponse evidence = row.evidence;
+        final HttpRequestResponse evidence = evidence(row);
         final OwaspEdition labels = edition.get();
         final AiSettings.Snapshot cfg = aiSettings.snapshot();
         if (aiWorker != null && !aiWorker.isDone()) {
@@ -714,6 +811,8 @@ public final class DashboardTab implements FindingListener {
     }
 
     private static final class Row {
+        /** The row's id in the Burp project, see {@link FindingStore}. */
+        final String id;
         final OffsetDateTime firstSeen;
         final String host;
         /** The sighting the row shows. These can switch to an in-scope sighting, see {@link #onFinding}. */
@@ -721,10 +820,17 @@ public final class DashboardTab implements FindingListener {
         String url;
         /** The request and response the finding was seen in, normally stored in a temp file; may be null. */
         HttpRequestResponse evidence;
+        /**
+         * True for a restored row whose request and response are only in the project file. {@link #evidence}
+         * is null then, and the dashboard reads them from the project when it needs them.
+         */
+        boolean evidenceInProject;
         /** Burp's scope result for {@link #url}; null until checked, and again after a scope change. */
         Boolean inScope;
 
-        Row(OffsetDateTime firstSeen, OwaspFinding finding, String host, String url, HttpRequestResponse evidence) {
+        Row(String id, OffsetDateTime firstSeen, OwaspFinding finding, String host, String url,
+            HttpRequestResponse evidence) {
+            this.id = id;
             this.firstSeen = firstSeen;
             this.finding = finding;
             this.host = host;
@@ -747,6 +853,15 @@ public final class DashboardTab implements FindingListener {
             data.add(r);
             int i = data.size() - 1;
             fireTableRowsInserted(i, i);
+        }
+
+        void addAll(List<Row> rows) {
+            if (rows.isEmpty()) {
+                return;
+            }
+            int first = data.size();
+            data.addAll(rows);
+            fireTableRowsInserted(first, data.size() - 1);
         }
 
         int indexOf(Row r) {

@@ -5,8 +5,10 @@ that **passively** inspects the traffic already flowing through Burp and flags i
 [**OWASP Top 10:2025**](https://top10.owasp.org/2025), or to the 2021 edition if you prefer. Findings are listed
 in a dedicated **OWASP Top 10** tab, where you can read the request and response behind each one, send the
 request to Repeater, and export a report. In Burp Pro the findings are also added to Burp's **Issues** list,
-and one opt-in **active** check (reflected XSS) runs during Burp audits. An optional **AI assistant** can
-explain any finding using your own AI provider and key (see [AI assistant](#ai-assistant-optional)).
+and one opt-in **active** check (reflected XSS) runs during Burp audits. In Burp Pro the list is also saved in
+your project, so it is still there when you reopen it (see [Saved with the project](#saved-with-the-project)).
+An optional **AI assistant** can explain any finding using your own AI provider and key (see
+[AI assistant](#ai-assistant-optional)).
 
 > **Authorized use only.** Run this only against applications you own or are explicitly permitted to test.
 > The **passive** checks inspect responses Burp already received and send nothing of their own. The single
@@ -113,10 +115,11 @@ The jar contains only this extension's classes.
 2. Extension type: **Java**.
 3. Select the jar: the prebuilt `dist/owasp-top10-helper.jar`, or your own build in `build/libs/`.
 4. Check the **Output** tab for the startup banner. It prints the Burp edition, how the checks run, the OWASP
-   edition in use, and the registered checks.
+   edition in use, how many saved findings it restored, and the registered checks.
 
 To upgrade from an older version, select **OWASP Top 10 Helper** in **Extensions → Installed**, click
-**Remove**, then add the new jar.
+**Remove**, then add the new jar. Findings saved in the project stay there, and the new version lists them
+again.
 
 Then, in **Burp Pro**, the checks run whenever Burp Scanner audits traffic:
 
@@ -167,7 +170,7 @@ Select a row to see it in the tabs below the list:
 - **Request** and **Response**: the messages behind the finding, in Burp's own read-only viewers, with the text
   the finding points at highlighted (for example the `Access-Control-Allow-Origin` header or the SQL error
   message). Findings about something missing, such as a header, have nothing to highlight. The messages are
-  kept in Burp's temporary files rather than in memory.
+  kept on disk, in Burp's temporary files or the project file, rather than in memory.
 - **AI analysis**: the reply from the optional AI assistant, once you ask it about the finding (see
   [AI assistant](#ai-assistant-optional)).
 
@@ -180,7 +183,8 @@ Right-click a row for:
 
 The toolbar has the OWASP edition drop-down (see [OWASP Top 10 edition](#owasp-top-10-edition)), the two scope
 filter buttons described below, **Export...** (see [Exporting a report](#exporting-a-report)), **AI...**
-(see [AI assistant](#ai-assistant-optional)), and **Clear**, which empties the list.
+(see [AI assistant](#ai-assistant-optional)), and **Clear**, which asks for confirmation and then removes every
+finding from the list and, in Burp Pro, from the project.
 
 Two buttons filter the list by Burp's target scope:
 
@@ -192,6 +196,28 @@ Two buttons filter the list by Burp's target scope:
 The list updates as soon as you change the scope. If a finding listed once per host was first seen on an
 out-of-scope URL, such as the `http://` redirect of an in-scope `https://` site, the row switches to the
 next in-scope URL where the same finding turns up, so the filter doesn't hide it.
+
+### Saved with the project
+
+In Burp Pro, each finding is saved in the project as soon as it is listed, together with the request and
+response behind it. When you reopen the project, or reload the extension, the **OWASP Top 10** tab lists the
+saved findings again, and the startup banner's `Saved findings:` line says how many it restored. Restored
+findings keep the time they were first seen, and seeing one again doesn't add a second row.
+
+- **Burp Pro with a project file:** nothing to do. Burp writes the findings into the project file along with
+  the rest of the project.
+- **Burp Pro with a temporary project:** Burp keeps a temporary project in memory and discards it when you
+  exit. To keep the findings, choose **Project > Save copy** before closing Burp, include the extensions' data
+  in the copy, and open that copy next time.
+- **Burp Community:** Community has no project files, so nothing is saved and the list starts empty each time
+  the extension loads. Export a report to keep the findings.
+
+**Clear** asks first, then deletes the findings from the project as well as from the list, so they don't come
+back when you reopen it.
+
+Burp keeps extension data under the extension's name, so a newer build of this jar lists the findings saved by
+an older one. Replies in the **AI analysis** tab aren't saved; ask again after a restart. The saved requests
+and responses can contain cookies and tokens, like the HTTP history Burp already keeps in the project file.
 
 ## Exporting a report
 
@@ -281,6 +307,9 @@ src/main/java/com/owasphelper/
 │   └── OwaspFinding.java             # check result (builder)
 ├── settings/
 │   └── EditionSetting.java           # the chosen edition, saved in Burp's user preferences
+├── store/
+│   ├── FindingStore.java             # saves the dashboard's findings in the Burp project and reads them back
+│   └── SavedFinding.java             # one finding read back from the project
 ├── ai/
 │   ├── AiProvider.java               # provider presets (OpenAI, Gemini, Anthropic, Ollama, custom)
 │   ├── AiSettings.java               # AI configuration, saved in Burp's user preferences
@@ -376,8 +405,9 @@ java -cp "testout:out:lib/montoya-api-2026.7.jar" com.owasphelper.ai.AiTests
   reflected-CORS-origin and stack-trace findings are **tentative** and need manual confirmation.
 - Header/cookie findings are scoped to reduce noise (for example header checks run on HTML responses). Tune
   the checks in `scan/checks/` to fit your target.
-- The dashboard list is kept in memory, so it starts empty after Burp restarts or the extension reloads.
-  Export a report to keep it. In Burp Pro the findings also stay in the project's Issues list.
+- In Burp Pro the dashboard list is saved in the project (see [Saved with the project](#saved-with-the-project)),
+  and the findings also stay in the project's Issues list. Burp Community has no project files, so there the
+  list starts empty each time the extension loads; export a report to keep it.
 - In Burp Pro this complements, and does not replace, Burp's own scanner. Run both.
 - The AI assistant is optional and advisory. It uses your own provider and key, runs only when you ask it
   about a finding, and its answers can be wrong — confirm them yourself. See
