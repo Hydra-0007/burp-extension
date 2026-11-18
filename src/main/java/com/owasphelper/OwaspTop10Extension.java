@@ -15,6 +15,7 @@ import com.owasphelper.ai.AiSettings;
 import com.owasphelper.scan.checks.ActiveReflectedXssCheck;
 import com.owasphelper.settings.EditionSetting;
 import com.owasphelper.store.FindingStore;
+import com.owasphelper.ui.AiContextMenu;
 import com.owasphelper.ui.DashboardTab;
 
 import java.util.List;
@@ -57,6 +58,9 @@ public class OwaspTop10Extension implements BurpExtension {
         api.extension().registerUnloadingHandler(websiteScanner::close);
         dashboard.enableScanning(websiteScanner, !community);
 
+        // Right-click "Analyze request with AI" in Proxy history, Repeater, Site map, and so on.
+        api.userInterface().registerContextMenuItemsProvider(new AiContextMenu(dashboard::analyzeRequests));
+
         String scanner;
         if (community) {
             CommunityTrafficScanner.start(api, passiveCheck);
@@ -91,6 +95,8 @@ public class OwaspTop10Extension implements BurpExtension {
                 + (community
                 ? "." // Community has no scanner
                 : ", and 'Crawl & scan site' runs Burp's crawler and active audit."));
+        logging.logToOutput("Right-click a request anywhere in Burp (Proxy history, Repeater, Site map) and "
+                + "choose 'Analyze request with AI' to check a specific request with your AI provider.");
         logging.logToOutput("Passive checks: " + checks.size());
         for (Check c : checks) {
             logging.logToOutput("  - " + c.id());
