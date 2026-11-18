@@ -293,6 +293,8 @@ and on any Burp version, and needs no Burp AI credits.
   including possible logic/access-control flaws (IDOR, authorization gaps), and add them as leads tagged
   `[AI]`.
 - **Build a test request** — write a request that would confirm a finding, ready to send to Repeater.
+- **Analyze a specific request** — right-click any request in Burp (Proxy history, Repeater, Site map, ...)
+  and send it to the AI to check that one request, even if nothing flagged it.
 
 Out of the box it is set up for a **local model served by [Ollama](https://ollama.com)** on your own
 machine (`http://localhost:11434/v1`, suggested model `qwen2.5-coder:7b`), so no API key is needed and **no
@@ -341,6 +343,12 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
 - **Build a test request:** right-click a finding and choose **AI: build a test request**. The suggested raw
   request appears in the **AI analysis** tab; right-click again and choose **Send AI test request to Repeater**
   to open it in Repeater. Review it before sending, and only test targets you are authorized to test.
+- **Analyze a request you noticed:** when you see a suspicious request anywhere in Burp — **Proxy → HTTP
+  history**, **Repeater**, **Target → Site map** — right-click it and choose **Extensions → OWASP Top 10
+  Helper → Analyze request with AI** (select several rows to analyze them together). The AI reads the request
+  and adds anything it spots to the list as `[AI]` leads, with a summary in the **AI analysis** tab. From a
+  lead you can then **AI: build a test request** to try it in Repeater. It does not send anything to the
+  target; it only reads the request you picked.
 
 ### Privacy and safety
 
@@ -398,6 +406,7 @@ src/main/java/com/owasphelper/
 ├── ui/
 │   ├── DashboardTab.java             # Swing suite tab: findings list, message viewers, menu, export, Ask AI
 │   ├── ActivityLog.java              # the "Activity log" tab: timestamped record of scans and AI tasks
+│   ├── AiContextMenu.java            # right-click "Analyze request with AI" in Proxy, Repeater, Site map
 │   └── AiSettingsDialog.java         # dialog for the AI provider, key and model
 └── util/
     ├── Html.java                     # HTML escaping + plain-text conversion

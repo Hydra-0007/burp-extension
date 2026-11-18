@@ -71,6 +71,7 @@ import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -1024,15 +1025,46 @@ public final class DashboardTab implements FindingListener {
                     JOptionPane.INFORMATION_MESSAGE);
             return;
         }
+        runDiscovery(items, "captured request" + (items.size() == 1 ? "" : "s"));
+    }
+
+    /**
+     * Analyzes specific request(s) the user picked from Burp's right-click menu (Proxy history, Repeater,
+     * Site map, and so on). Called on the EDT; the AI work runs on a background thread.
+     */
+    public void analyzeRequests(List<HttpRequestResponse> requests) {
+        if (requests == null || requests.isEmpty()) {
+            return;
+        }
+        if (!ensureAiConfigured()) {
+            return;
+        }
+        if (!aiTaskRunning.compareAndSet(false, true)) {
+            JOptionPane.showMessageDialog(dialogParent(), "An AI task is already running. Wait for it to finish.",
+                    "Analyze request with AI", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        List<HttpRequestResponse> items = requests.size() > AI_DISCOVER_LIMIT
+                ? new ArrayList<>(requests.subList(0, AI_DISCOVER_LIMIT))
+                : new ArrayList<>(requests);
+        runDiscovery(items, "selected request" + (items.size() == 1 ? "" : "s"));
+    }
+
+    /**
+     * Shared AI discovery run for "find issues in captured traffic" and the right-click "analyze request".
+     * Precondition: {@link #aiTaskRunning} is already set true by the caller; this clears it when finished.
+     * Call on the EDT.
+     */
+    private void runDiscovery(List<HttpRequestResponse> items, String source) {
         final AiSettings.Snapshot cfg = aiSettings.snapshot();
         final AtomicInteger added = new AtomicInteger();
+        final List<String> foundIssues = Collections.synchronizedList(new ArrayList<>());
         detailTabs.setSelectedComponent(aiScroll);
-        aiOutput.setText(wrapHtml("<p><i>Reviewing " + items.size() + " request" + (items.size() == 1 ? "" : "s")
-                + " with " + Html.escape(cfg.model()) + "&hellip;</i></p>"));
+        aiOutput.setText(wrapHtml("<p><i>Analyzing " + items.size() + " " + source + " with "
+                + Html.escape(cfg.model()) + "&hellip;</i></p>"));
         aiOutput.setCaretPosition(0);
-        setScanStatus("AI scan: 0 of " + items.size() + "...");
-        logActivity("AI find-issues started: " + items.size() + " request" + (items.size() == 1 ? "" : "s")
-                + " sent to " + cfg.model() + ".");
+        setScanStatus("AI analysis: 0 of " + items.size() + "...");
+        logActivity("AI analysis started: " + items.size() + " " + source + " sent to " + cfg.model() + ".");
         new SwingWorker<Void, Void>() {
             int errors;
 
@@ -1042,7 +1074,9 @@ public final class DashboardTab implements FindingListener {
                 for (HttpRequestResponse rr : items) {
                     try {
                         for (AiTasks.Lead lead : AiTasks.discover(cfg, rr)) {
-                            onFinding(AiTasks.toFinding(lead), hostOf(rr), urlOf(rr), rr);
+                            OwaspFinding finding = AiTasks.toFinding(lead);
+                            onFinding(finding, hostOf(rr), urlOf(rr), rr);
+                            foundIssues.add(finding.name());
                             added.incrementAndGet();
                         }
                     } catch (AiException ex) {
@@ -1050,7 +1084,7 @@ public final class DashboardTab implements FindingListener {
                     }
                     done++;
                     final int fDone = done;
-                    SwingUtilities.invokeLater(() -> setScanStatus("AI scan: " + fDone + " of " + items.size()
+                    SwingUtilities.invokeLater(() -> setScanStatus("AI analysis: " + fDone + " of " + items.size()
                             + "...  leads: " + added.get()));
                 }
                 return null;
@@ -1061,21 +1095,40 @@ public final class DashboardTab implements FindingListener {
                 aiTaskRunning.set(false);
                 final int errs = errors;
                 SwingUtilities.invokeLater(() -> {
-                    int n = added.get();
-                    aiOutput.setText(wrapHtml("<h2>AI review of captured traffic</h2><p>Reviewed " + items.size()
-                            + " request" + (items.size() == 1 ? "" : "s") + " and added <b>" + n + "</b> lead"
-                            + (n == 1 ? "" : "s") + " to the list"
-                            + (errs > 0 ? " (" + errs + " request" + (errs == 1 ? "" : "s") + " failed)" : "")
-                            + ".</p><p style='color:#777;'>Leads are tagged <code>[AI]</code> and are tentative; "
-                            + "confirm each one yourself.</p>"));
-                    aiOutput.setCaretPosition(0);
-                    setScanStatus("AI scan complete: " + n + " lead" + (n == 1 ? "" : "s") + " added.");
+                    renderDiscoverySummary(items.size(), source, foundIssues, errs);
+                    setScanStatus("AI analysis complete: " + added.get() + " lead"
+                            + (added.get() == 1 ? "" : "s") + " added.");
                 });
-                logActivity("AI find-issues finished: " + added.get() + " lead" + (added.get() == 1 ? "" : "s")
-                        + " added" + (errs > 0 ? ", " + errs + " request" + (errs == 1 ? "" : "s") + " failed" : "")
-                        + ".");
+                logActivity("AI analysis finished: " + added.get() + " lead" + (added.get() == 1 ? "" : "s")
+                        + " added" + (errs > 0 ? ", " + errs + " failed" : "") + ".");
             }
         }.execute();
+    }
+
+    private void renderDiscoverySummary(int count, String source, List<String> issues, int errors) {
+        StringBuilder html = new StringBuilder();
+        html.append("<h2>AI analysis</h2><p>Reviewed ").append(count).append(' ').append(Html.escape(source))
+                .append(" and added <b>").append(issues.size()).append("</b> lead")
+                .append(issues.size() == 1 ? "" : "s").append(" to the list")
+                .append(errors > 0 ? " (" + errors + " failed)" : "").append(".</p>");
+        if (!issues.isEmpty()) {
+            html.append("<ul>");
+            int shown = 0;
+            synchronized (issues) {
+                for (String name : issues) {
+                    if (shown++ >= 30) {
+                        html.append("<li>&hellip;</li>");
+                        break;
+                    }
+                    html.append("<li>").append(Html.escape(name)).append("</li>");
+                }
+            }
+            html.append("</ul>");
+        }
+        html.append("<p style='color:#777;'>Leads are tagged <code>[AI]</code> and are tentative; confirm each "
+                + "one yourself. Use <b>AI: build a test request</b> on a lead to get a request for Repeater.</p>");
+        aiOutput.setText(wrapHtml(html.toString()));
+        aiOutput.setCaretPosition(0);
     }
 
     /** Point 4: ask the AI to build a raw HTTP request that would confirm the selected finding. */
