@@ -174,6 +174,11 @@ Select a row to see it in the tabs below the list:
   kept on disk, in Burp's temporary files or the project file, rather than in memory.
 - **AI analysis**: the reply from the optional AI assistant, once you ask it about the finding (see
   [AI assistant](#ai-assistant-optional)).
+- **Activity log**: a timestamped record of the background work the dashboard starts, so you can see what the
+  extension and the AI are doing. It logs scans and AI tasks when they start, finish or fail, and AI lines
+  name the model, so you can tell when finding data was sent to a provider. It does not log every request as
+  you browse, only the actions you trigger here. The log is in memory only (not saved) and has a **Clear log**
+  button.
 
 Right-click a row for:
 
@@ -392,6 +397,7 @@ src/main/java/com/owasphelper/
 │   └── ReportWriter.java             # builds the report text
 ├── ui/
 │   ├── DashboardTab.java             # Swing suite tab: findings list, message viewers, menu, export, Ask AI
+│   ├── ActivityLog.java              # the "Activity log" tab: timestamped record of scans and AI tasks
 │   └── AiSettingsDialog.java         # dialog for the AI provider, key and model
 └── util/
     ├── Html.java                     # HTML escaping + plain-text conversion
