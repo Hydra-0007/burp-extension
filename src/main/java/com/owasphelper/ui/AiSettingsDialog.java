@@ -65,15 +65,18 @@ public final class AiSettingsDialog {
                 + "your running server has, or type one.");
         apiKey.setToolTipText("Sent as a Bearer token. Leave blank to use the " + AiSettings.KEY_ENV_VAR
                 + " environment variable instead, so the key is not written to disk.");
-        maxTokens.setToolTipText("Maximum reply length in tokens. Blank or 0 lets the provider decide.");
+        maxTokens.setToolTipText("Longest reply, in tokens. Leave blank to let the provider decide (best for "
+                + "models that think before answering, where a small cap can be used up before any answer).");
         temperature.setToolTipText("Blank uses the provider default. Lower is more focused; 0.2 suits security use.");
 
-        // Picking a provider fills in its endpoint and a suggested model; added after the initial values.
+        // Picking a provider fills in its endpoint, a suggested model and its suggested reply limit; added
+        // after the initial values so it doesn't overwrite the loaded settings on open.
         provider.addActionListener(e -> {
             AiProvider p = (AiProvider) provider.getSelectedItem();
             if (p != null) {
                 baseUrl.setText(p.defaultBaseUrl());
                 setModelText(model, p.defaultModel());
+                maxTokens.setText(p.defaultMaxTokens());
             }
         });
 
@@ -188,6 +191,18 @@ public final class AiSettingsDialog {
         });
 
         save.addActionListener(e -> {
+            String maxTokensProblem = AiSettings.maxTokensProblem(maxTokens.getText());
+            String temperatureProblem = AiSettings.temperatureProblem(temperature.getText());
+            if (maxTokensProblem != null) {
+                status.setText(maxTokensProblem);
+                maxTokens.requestFocusInWindow();
+                return;
+            }
+            if (temperatureProblem != null) {
+                status.setText(temperatureProblem);
+                temperature.requestFocusInWindow();
+                return;
+            }
             settings.update(enabled.isSelected(), (AiProvider) provider.getSelectedItem(), baseUrl.getText(),
                     new String(apiKey.getPassword()), modelText(model), maxTokens.getText(), temperature.getText());
             dialog.dispose();

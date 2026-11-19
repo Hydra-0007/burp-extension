@@ -1,0 +1,54 @@
+name: CI
+
+# Builds the extension jar and runs the two standalone test harnesses (test/RunChecks.java and
+# test/AiTests.java) the same way the README documents, so every push and pull request is checked.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Validate the Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Build the extension jar
+        run: ./gradlew --no-daemon jar
+
+      - name: Download the Montoya API for the test harnesses
+        run: |
+          set -eu
+          # Keep the version in step with build.gradle.kts so the harness compiles against the same API.
+          version="$(grep -oE 'montoya-api:[0-9.]+' build.gradle.kts | cut -d: -f2)"
+          echo "Montoya API version: $version"
+          mkdir -p lib
+          curl -fsSL -o "lib/montoya-api-$version.jar" \
+            "https://repo1.maven.org/maven2/net/portswigger/burp/extensions/montoya-api/$version/montoya-api-$version.jar"
+          echo "MONTOYA_JAR=lib/montoya-api-$version.jar" >> "$GITHUB_ENV"
+
+      - name: Compile the extension and the test harnesses
+        run: |
+          set -eu
+          javac --release 17 -cp "$MONTOYA_JAR" -d out $(find src/main/java -name '*.java')
+          javac --release 17 -cp "out:$MONTOYA_JAR" -d testout test/RunChecks.java test/AiTests.java
+
+      - name: Run the check harness
+        run: java -cp "testout:out:$MONTOYA_JAR" RunChecks
+
+      - name: Run the AI helper tests
+        run: java -cp "testout:out:$MONTOYA_JAR" com.owasphelper.ai.AiTests

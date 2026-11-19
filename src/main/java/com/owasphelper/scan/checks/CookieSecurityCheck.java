@@ -34,6 +34,7 @@ public final class CookieSecurityCheck implements Check {
             String nameValue = parts[0].trim();
             int eq = nameValue.indexOf('=');
             String cookieName = eq >= 0 ? nameValue.substring(0, eq).trim() : nameValue;
+            String cookieValue = eq >= 0 ? nameValue.substring(eq + 1).trim() : "";
             if (cookieName.isEmpty()) {
                 continue;
             }
@@ -41,6 +42,7 @@ public final class CookieSecurityCheck implements Check {
             boolean secure = false;
             boolean httpOnly = false;
             boolean sameSite = false;
+            boolean cleared = cookieValue.isEmpty();
             for (int i = 1; i < parts.length; i++) {
                 String attr = parts[i].trim().toLowerCase(Locale.ROOT);
                 if (attr.equals("secure")) {
@@ -49,7 +51,17 @@ public final class CookieSecurityCheck implements Check {
                     httpOnly = true;
                 } else if (attr.startsWith("samesite")) {
                     sameSite = true;
+                } else if (attr.equals("max-age=0") || attr.startsWith("max-age=-")) {
+                    cleared = true; // Max-Age=0 (or negative) deletes the cookie
+                } else if (attr.startsWith("expires=") && attr.contains("1970")) {
+                    cleared = true; // epoch Expires deletes the cookie
                 }
+            }
+
+            // A cookie being deleted on logout (empty value, Max-Age=0, or an epoch-1970 Expires) holds no
+            // session data, so its missing flags are not a real risk. Skip it to cut noise.
+            if (cleared) {
+                continue;
             }
 
             boolean csrfToken = isCsrfTokenCookie(cookieName);

@@ -158,6 +158,31 @@ public class RunChecks {
         check("active XSS: non-HTML reflection -> no issue", activeIssueCount("JSON") == 0);
         check("active XSS: no reflection -> no issue", activeIssueCount("NONE") == 0);
 
+        // 19. Logout cookie (empty value + Max-Age=0) is not flagged for missing flags.
+        List<OwaspFinding> f19 = run(scan, req("GET", "https://ex.com/logout", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html"),
+                        h("Set-Cookie", "sessionid=; Path=/; Max-Age=0")), "<html>bye</html>"));
+        check("logout cookie not flagged", countName(f19, "Cookie without") == 0);
+
+        // 20. data-src is not mixed content (lazy-load attribute, not fetched at render time).
+        List<OwaspFinding> f20 = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html")),
+                        "<img data-src=\"http://cdn.example.com/a.jpg\">"));
+        check("data-src not flagged as mixed content", countName(f20, "Mixed content") == 0);
+
+        // 20b. a genuine src over http is still mixed content.
+        List<OwaspFinding> f20b = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html")),
+                        "<img src=\"http://cdn.example.com/a.jpg\">"));
+        check("genuine http src still flagged", countName(f20b, "Mixed content") == 1);
+
+        // 21. CSP set via <meta http-equiv> suppresses the missing-CSP finding.
+        List<OwaspFinding> f21 = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html"), h("X-Content-Type-Options", "nosniff")),
+                        "<html><head><meta http-equiv=\"Content-Security-Policy\" "
+                                + "content=\"default-src 'self'\"></head></html>"));
+        check("CSP meta suppresses missing-CSP", countName(f21, "Missing Content-Security-Policy") == 0);
+
         System.out.println();
         System.out.println("RESULTS: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {

@@ -43,12 +43,24 @@ final class Redactor {
             "session", "sessid", "jsessionid", "phpsessid", "bearer"};
 
     private static final String[] SENSITIVE_EXACT_TOKENS = {
-            "auth", "pwd", "sid", "otp", "totp", "mfa"};
+            "auth", "pwd", "pass", "sid", "otp", "totp", "mfa"};
+
+    /**
+     * Compounds whose parts are separate tokens, so they only match once the tokens are joined, for example
+     * {@code api_key}/{@code apiKey}/{@code X-API-Key} -> {@code apikey}. These are the multi-word secret
+     * names the token-prefix test above misses, because neither {@code api} nor {@code key} is sensitive on
+     * its own.
+     */
+    private static final String[] SENSITIVE_TOKEN_PAIRS = {
+            "apikey", "accesskey", "secretkey", "privatekey", "clientsecret", "clientid",
+            "sessionid", "sessionkey", "authtoken", "accesstoken", "refreshtoken", "bearertoken"};
 
     /** Headers that must always be blanked even though their names don't contain the parts above. */
     private static final String[] SENSITIVE_HEADER_EXACT = {
             "cookie", "set-cookie", "authorization", "proxy-authorization", "authentication",
-            "x-csrf-token", "x-xsrf-token", "x-amz-security-token"};
+            "x-csrf-token", "x-xsrf-token", "x-amz-security-token",
+            "x-api-key", "api-key", "apikey", "x-goog-api-key", "ocp-apim-subscription-key",
+            "x-functions-key", "x-auth-token", "x-access-token"};
 
     private static final Pattern REQUEST_LINE = Pattern.compile("^[A-Z]+ \\S+ HTTP/\\d");
 
@@ -93,6 +105,15 @@ final class Redactor {
                     int colon = bare.indexOf(':');
                     if (colon > 0 && isSensitiveName(bare.substring(0, colon).trim())) {
                         line = bare.substring(0, colon) + ": " + REDACTED + (cr ? "\r" : "");
+                    } else if (colon > 0) {
+                        // A non-sensitive header whose value is a URL can still carry a token in its query
+                        // string, e.g. Location or Referer: .../cb?access_token=... . Redact sensitive query
+                        // params inside the value, leaving the rest of the header intact.
+                        String value = bare.substring(colon + 1);
+                        String redactedValue = redactValueQuery(value);
+                        if (!redactedValue.equals(value)) {
+                            line = bare.substring(0, colon) + ":" + redactedValue + (cr ? "\r" : "");
+                        }
                     }
                 }
             }
@@ -102,6 +123,21 @@ final class Redactor {
             }
         }
         return out.toString();
+    }
+
+    /** Redacts sensitive query params inside a header value that contains a URL, up to any trailing space. */
+    private static String redactValueQuery(String value) {
+        int q = value.indexOf('?');
+        if (q < 0) {
+            return value;
+        }
+        String before = value.substring(0, q + 1);
+        String rest = value.substring(q + 1);
+        int sp = rest.indexOf(' '); // header values such as Link are "<url>; rel=..."; stop at the space
+        if (sp >= 0) {
+            return before + redactQueryPairs(rest.substring(0, sp)) + rest.substring(sp);
+        }
+        return before + redactQueryPairs(rest);
     }
 
     /** Redacts sensitive parameter values in the "?a=b&c=d" part of a request line. */
@@ -116,7 +152,7 @@ final class Redactor {
         return requestLine.substring(0, q + 1) + redactQueryPairs(query) + rest;
     }
 
-    /** Redacts the body: form-encoded pairs and JSON fields with sensitive names. */
+    /** Redacts the body: form-encoded pairs or JSON fields with sensitive names, by content type. */
     private static String redactBody(String message) {
         int blank = indexOfBlankLine(message);
         if (blank < 0) {
@@ -127,14 +163,43 @@ final class Redactor {
         if (body.isBlank()) {
             return message;
         }
-        // Redact JSON fields first, then form pairs. Running both is safe: JSON keys are "name":value (no
-        // '='), and a form name=value segment is not "name":value, so neither pass corrupts the other. This
-        // also covers mixed bodies such as profile={...}&password=... that a braces check would have skipped.
-        String redacted = redactJsonFields(body);
-        if (redacted.indexOf('=') >= 0) {
-            redacted = redactFormBody(redacted);
+        // Only treat the body as form or JSON when it really is one. The form pass splits on '&' and '=',
+        // so running it over an HTML or JSON body wrecked evidence: an "&token=" inside a link href or a URL
+        // value swallowed everything after it. The declared content type (or a JSON-looking body) decides
+        // which pass, if any, applies.
+        String contentType = contentTypeOf(head);
+        if (contentType.contains("x-www-form-urlencoded")) {
+            return head + redactFormBody(body);
         }
-        return head + redacted;
+        if (contentType.contains("json") || looksLikeJson(body)) {
+            return head + redactJsonFields(body);
+        }
+        // HTML, plain text, XML, binary and so on: leave the body structure alone. Secret *shapes* (private
+        // keys, bearer tokens, API keys, JWTs) are still removed by redactSecrets over the whole message.
+        return message;
+    }
+
+    /** The lower-cased {@code Content-Type} value from the header block, or "" if there is none. */
+    private static String contentTypeOf(String head) {
+        for (String line : head.split("\n")) {
+            String bare = line.endsWith("\r") ? line.substring(0, line.length() - 1) : line;
+            int colon = bare.indexOf(':');
+            if (colon > 0 && bare.substring(0, colon).trim().equalsIgnoreCase("content-type")) {
+                return bare.substring(colon + 1).trim().toLowerCase(Locale.ROOT);
+            }
+        }
+        return "";
+    }
+
+    /** True if the body's first non-whitespace character opens a JSON object or array. */
+    private static boolean looksLikeJson(String body) {
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (!Character.isWhitespace(c)) {
+                return c == '{' || c == '[';
+            }
+        }
+        return false;
     }
 
     private static String redactFormBody(String body) {
@@ -190,7 +255,9 @@ final class Redactor {
                 return true;
             }
         }
-        for (String token : tokenize(rawName)) {
+        List<String> tokens = tokenize(rawName);
+        for (int i = 0; i < tokens.size(); i++) {
+            String token = tokens.get(i);
             for (String prefix : SENSITIVE_ROOT_PREFIXES) {
                 if (token.startsWith(prefix)) {
                     return true;
@@ -199,6 +266,15 @@ final class Redactor {
             for (String exact : SENSITIVE_EXACT_TOKENS) {
                 if (token.equals(exact)) {
                     return true;
+                }
+            }
+            // A compound split across two tokens, e.g. "api" + "key" from api_key, apiKey or X-API-Key.
+            if (i + 1 < tokens.size()) {
+                String pair = token + tokens.get(i + 1);
+                for (String compound : SENSITIVE_TOKEN_PAIRS) {
+                    if (pair.equals(compound)) {
+                        return true;
+                    }
                 }
             }
         }

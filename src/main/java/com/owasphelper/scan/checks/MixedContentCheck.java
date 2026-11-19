@@ -16,9 +16,11 @@ import java.util.regex.Pattern;
 /** Cryptographic failures: flags HTTPS pages that load sub-resources over cleartext HTTP (mixed content). */
 public final class MixedContentCheck implements Check {
 
-    // Matches src="http://..." on scripts, images, iframes, media — genuine sub-resources.
+    // Matches src="http://..." on scripts, images, iframes, media — genuine sub-resources. The lookbehind
+    // keeps it from matching data-src, data-lazy-src and similar lazy-load attributes, whose URL is not
+    // fetched until script copies it into src, so it isn't mixed content at render time.
     private static final Pattern HTTP_SUBRESOURCE =
-            Pattern.compile("src\\s*=\\s*[\"']?http://", Pattern.CASE_INSENSITIVE);
+            Pattern.compile("(?<![\\w-])src\\s*=\\s*[\"']?http://", Pattern.CASE_INSENSITIVE);
 
     @Override
     public String id() {

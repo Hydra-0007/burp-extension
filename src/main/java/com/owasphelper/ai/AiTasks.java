@@ -192,7 +192,7 @@ public final class AiTasks {
                 + "\n\nOriginal request (untrusted):\n" + redactedRequest(evidence)
                 + "\n\nOriginal response (untrusted):\n" + redactedResponse(evidence)
                 + "\n\nReturn the raw HTTP request only.";
-        return stripFences(AiClient.complete(cfg, system, user));
+        return ensureRequestWellFormed(stripFences(AiClient.complete(cfg, system, user)));
     }
 
     /**
@@ -367,6 +367,36 @@ public final class AiTasks {
             t = t.substring(0, lastFence);
         }
         return t.strip();
+    }
+
+    /**
+     * Makes a raw HTTP request well-formed so Repeater can send it: normalises line endings to CRLF and
+     * guarantees the blank line that ends the header block.
+     *
+     * <p>Without this, a request times out. {@link #stripFences} ends with {@code String.strip()}, which
+     * removes the trailing blank line, and a model often omits it anyway. A request with no body (most of
+     * these, being GET probes) then has no header terminator, so the server waits for more headers until it
+     * gives up with "408 Request Timeout". Burp's own CRLF normalisation doesn't help, because it only adds
+     * {@code \r} to lines that already end in {@code \n} and never adds the missing blank line.</p>
+     *
+     * <p>Idempotent: a request that already ends its headers correctly is returned unchanged (bar line-ending
+     * normalisation), so it is safe to apply more than once.</p>
+     */
+    public static String ensureRequestWellFormed(String rawRequest) {
+        if (rawRequest == null || rawRequest.isBlank()) {
+            return rawRequest == null ? "" : rawRequest;
+        }
+        String crlf = rawRequest.replace("\r\n", "\n").replace('\r', '\n').replace("\n", "\r\n");
+        if (crlf.contains("\r\n\r\n")) {
+            // A blank line is present, so the headers are already terminated (a body, if any, follows it).
+            return crlf;
+        }
+        // No terminator: the whole text is the request line and headers. Trim trailing blank lines and add
+        // exactly one, so the header block ends.
+        while (crlf.endsWith("\r\n")) {
+            crlf = crlf.substring(0, crlf.length() - 2);
+        }
+        return crlf + "\r\n\r\n";
     }
 
     private static OwaspCategory toCategory(String category, boolean logicFlaw) {

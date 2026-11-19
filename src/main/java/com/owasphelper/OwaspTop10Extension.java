@@ -82,7 +82,7 @@ public class OwaspTop10Extension implements BurpExtension {
                 + ". Change the edition in the 'OWASP Top 10' tab.");
         logging.logToOutput("AI assistant: " + (aiSettings.isEnabled()
                 ? "on, using " + aiSettings.describe()
-                : "off. Turn it on with the 'AI...' button on the 'OWASP Top 10' tab."));
+                : "off. Turn it on with the 'AI \u25be' menu on the 'OWASP Top 10' tab."));
         if (community) {
             logging.logToOutput("Saved findings: none. Burp Community has no project files, so the list starts "
                     + "empty each time the extension loads. Export a report to keep it.");

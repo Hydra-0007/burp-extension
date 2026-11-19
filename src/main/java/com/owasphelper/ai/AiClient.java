@@ -87,7 +87,7 @@ public final class AiClient {
         if (status < 200 || status >= 300) {
             throw new AiException("The AI provider returned HTTP " + status + ": " + errorMessage(response.body()));
         }
-        return extractContent(response.body());
+        return extractContent(response.body(), cfg.maxTokens());
     }
 
     /**
@@ -196,7 +196,7 @@ public final class AiClient {
         }
     }
 
-    private static String requestBody(Snapshot cfg, String systemMessage, String userMessage) {
+    static String requestBody(Snapshot cfg, String systemMessage, String userMessage) {
         StringBuilder b = new StringBuilder(512);
         b.append("{\"model\":").append(Json.quote(cfg.model()));
         b.append(",\"messages\":[");
@@ -204,7 +204,8 @@ public final class AiClient {
         b.append(",{\"role\":\"user\",\"content\":").append(Json.quote(userMessage)).append('}');
         b.append(']');
         if (cfg.maxTokens() > 0) {
-            b.append(",\"max_tokens\":").append(cfg.maxTokens());
+            b.append(isOpenAiApi(cfg.baseUrl()) ? ",\"max_completion_tokens\":" : ",\"max_tokens\":")
+                    .append(cfg.maxTokens());
         }
         if (cfg.temperature() != null) {
             b.append(",\"temperature\":").append(cfg.temperature());
@@ -213,8 +214,22 @@ public final class AiClient {
         return b.toString();
     }
 
+    /**
+     * True for OpenAI's own API, which takes the reply limit as {@code max_completion_tokens}: its reasoning
+     * models reject the older {@code max_tokens}. Other OpenAI-compatible servers (Ollama, LM Studio, the
+     * Gemini and Anthropic compatibility endpoints) accept {@code max_tokens}, so they keep getting it.
+     */
+    static boolean isOpenAiApi(String baseUrl) {
+        try {
+            String host = URI.create(baseUrl == null ? "" : baseUrl.trim()).getHost();
+            return host != null && host.equalsIgnoreCase("api.openai.com");
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     /** Pulls {@code choices[0].message.content} out of a successful response. */
-    private static String extractContent(String responseBody) throws AiException {
+    private static String extractContent(String responseBody, int maxTokens) throws AiException {
         Object root;
         try {
             root = Json.parse(responseBody);
@@ -226,8 +241,8 @@ public final class AiClient {
         if (choices == null || choices.isEmpty()) {
             throw new AiException("The AI response contained no choices: " + snippet(responseBody));
         }
-        Map<String, Object> message = Json.asObject(Json.asObject(choices.get(0)) == null
-                ? null : Json.asObject(choices.get(0)).get("message"));
+        Map<String, Object> choice = Json.asObject(choices.get(0));
+        Map<String, Object> message = choice == null ? null : Json.asObject(choice.get("message"));
         if (message == null) {
             throw new AiException("The AI response had no message: " + snippet(responseBody));
         }
@@ -238,6 +253,13 @@ public final class AiClient {
         String refusal = Json.asString(message.get("refusal"));
         if (refusal != null && !refusal.isBlank()) {
             throw new AiException("The AI declined to answer: " + refusal.strip());
+        }
+        if ("length".equals(Json.asString(choice.get("finish_reason")))) {
+            // Reasoning models count their hidden thinking against the limit, so a small cap can be used up
+            // before any answer is written.
+            throw new AiException("The model reached its reply limit before it wrote an answer"
+                    + (maxTokens > 0 ? " (Max tokens is " + maxTokens + ")" : "")
+                    + ". Raise Max tokens in AI \u25be \u2192 Settings, or leave it blank to let the provider decide.");
         }
         throw new AiException("The AI returned an empty answer.");
     }

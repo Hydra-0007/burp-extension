@@ -20,7 +20,6 @@ public final class AiSettings {
 
     /** Environment variable used when no key is saved, so the key need not be written to disk. */
     public static final String KEY_ENV_VAR = "OWASP_HELPER_AI_KEY";
-    static final int DEFAULT_MAX_TOKENS = 1024;
 
     private static final String P_ENABLED = "aiEnabled";
     private static final String P_PROVIDER = "aiProvider";
@@ -30,7 +29,12 @@ public final class AiSettings {
     private static final String P_MAX_TOKENS = "aiMaxTokens";
     private static final String P_TEMPERATURE = "aiTemperature";
 
-    /** An immutable copy of the settings for one request, safe to hand to a background thread. */
+    /**
+     * An immutable copy of the settings for one request, safe to hand to a background thread.
+     *
+     * @param maxTokens   the reply limit, or 0 to send none and let the provider decide
+     * @param temperature the sampling temperature, or null to send none
+     */
     public record Snapshot(AiProvider provider, String baseUrl, String apiKey, String model,
                            int maxTokens, Double temperature) {
     }
@@ -42,7 +46,7 @@ public final class AiSettings {
     private String baseUrl = AiProvider.OLLAMA.defaultBaseUrl();
     private String apiKey = "";
     private String model = AiProvider.OLLAMA.defaultModel();
-    private String maxTokens = String.valueOf(DEFAULT_MAX_TOKENS);
+    private String maxTokens = AiProvider.OLLAMA.defaultMaxTokens();
     private String temperature = "";
 
     public AiSettings(Preferences preferences) {
@@ -57,7 +61,9 @@ public final class AiSettings {
             baseUrl = orElse(pref(P_BASE_URL), provider.defaultBaseUrl());
             apiKey = orElse(pref(P_API_KEY), "");
             model = orElse(pref(P_MODEL), provider.defaultModel());
-            maxTokens = orElse(pref(P_MAX_TOKENS), String.valueOf(DEFAULT_MAX_TOKENS));
+            // Only a value that was never saved gets the default: a saved blank means "send no limit".
+            String savedMaxTokens = pref(P_MAX_TOKENS);
+            maxTokens = savedMaxTokens == null ? provider.defaultMaxTokens() : savedMaxTokens;
             temperature = orElse(pref(P_TEMPERATURE), "");
         } catch (RuntimeException ignored) {
             // unreadable preferences: keep the defaults
@@ -147,26 +153,57 @@ public final class AiSettings {
         }
     }
 
-    private static int parseMaxTokens(String value) {
+    /** The reply limit to send: blank, 0, or anything that isn't a positive whole number means none. */
+    static int parseMaxTokens(String value) {
         if (value == null || value.isBlank()) {
-            return DEFAULT_MAX_TOKENS;
+            return 0;
         }
         try {
-            return Integer.parseInt(value.trim());
+            return Math.max(0, Integer.parseInt(value.trim()));
         } catch (NumberFormatException e) {
-            return DEFAULT_MAX_TOKENS;
+            return 0;
         }
     }
 
-    private static Double parseTemperature(String value) {
+    /** The temperature to send, or null for blank or anything that isn't a finite number. */
+    static Double parseTemperature(String value) {
         if (value == null || value.isBlank()) {
             return null;
         }
         try {
-            return Double.parseDouble(value.trim());
+            double t = Double.parseDouble(value.trim());
+            // NaN or Infinity would make the JSON request body invalid.
+            return Double.isFinite(t) ? t : null;
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    /** Why the Max tokens text can't be saved, or null if it is blank or a whole number of 0 or more. */
+    public static String maxTokensProblem(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            if (Integer.parseInt(value.trim()) >= 0) {
+                return null;
+            }
+        } catch (NumberFormatException e) {
+            // reported below
+        }
+        return "Max tokens must be a whole number, or blank to let the provider decide.";
+    }
+
+    /** Why the Temperature text can't be saved, or null if it is blank or a number from 0 to 2. */
+    public static String temperatureProblem(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        Double t = parseTemperature(value);
+        if (t != null && t >= 0 && t <= 2) {
+            return null;
+        }
+        return "Temperature must be a number from 0 to 2, or blank to use the provider's default.";
     }
 
     private String pref(String key) {

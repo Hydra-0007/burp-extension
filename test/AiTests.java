@@ -29,6 +29,10 @@ public final class AiTests {
     public static void main(String[] args) throws Exception {
         jsonTests();
         redactorTests();
+        redactorNameAndBodyTests();
+        requestBodyTests();
+        settingsTests();
+        requestShapeTests();
         httpTests();
 
         System.out.println();
@@ -95,6 +99,136 @@ public final class AiTests {
         check("null stays null", Redactor.redact(null) == null);
     }
 
+    // ---- redaction: compound names, content-type-aware body, URL-valued headers ----
+
+    private static void redactorNameAndBodyTests() {
+        System.out.println("Redactor (names and body)");
+
+        // Compound key/secret header names (the token-prefix test alone misses these).
+        String headers = "GET /v1/items HTTP/1.1\r\nHost: api.example.com\r\n"
+                + "X-API-Key: live_AAAA1111\r\nApi-Key: azure_BBBB2222\r\nX-Goog-Api-Key: goog_CCCC3333\r\n"
+                + "Ocp-Apim-Subscription-Key: apim_DDDD4444\r\n\r\n";
+        String redHeaders = Redactor.redact(headers);
+        check("X-API-Key redacted", !redHeaders.contains("live_AAAA1111"));
+        check("Api-Key redacted", !redHeaders.contains("azure_BBBB2222"));
+        check("X-Goog-Api-Key redacted", !redHeaders.contains("goog_CCCC3333"));
+        check("APIM subscription key redacted", !redHeaders.contains("apim_DDDD4444"));
+        check("Host kept", redHeaders.contains("Host: api.example.com"));
+
+        // Sensitive query-string names: api_key and apiKey, not only the one-word apikey.
+        String query = "POST /login?api_key=QS1&apiKey=QS2&safe=keep HTTP/1.1\r\nHost: ex.com\r\n\r\n";
+        String redQuery = Redactor.redact(query);
+        check("query api_key redacted", !redQuery.contains("QS1"));
+        check("query apiKey redacted", !redQuery.contains("QS2"));
+        check("non-sensitive query param kept", redQuery.contains("safe=keep"));
+
+        // JSON body: sensitive field values redacted, evidence kept.
+        String json = "POST /a HTTP/1.1\r\nHost: ex.com\r\nContent-Type: application/json\r\n\r\n"
+                + "{\"user\":\"bob\",\"pass\":\"hunter2\",\"apiKey\":\"K1\",\"private_key\":\"K2\",\"note\":\"keepme\"}";
+        String redJson = Redactor.redact(json);
+        check("json pass redacted", !redJson.contains("hunter2"));
+        check("json apiKey redacted", !redJson.contains("K1"));
+        check("json private_key redacted", !redJson.contains("K2"));
+        check("json non-sensitive value kept", redJson.contains("keepme") && redJson.contains("\"user\":\"bob\""));
+
+        // HTML body must NOT be treated as a form: evidence and entities survive.
+        String html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"
+                + "<p>Terms &amp; conditions</p><a href=\"/x?a=1&amp;token=abc\">n</a>"
+                + "<div id=\"evidence\">KEEP THIS</div>";
+        String redHtml = Redactor.redact(html);
+        check("html evidence preserved", redHtml.contains("KEEP THIS") && redHtml.contains("id=\"evidence\""));
+        check("html entity preserved", redHtml.contains("Terms &amp; conditions"));
+
+        // JSON response whose value contains a URL with &token= must keep sibling fields intact.
+        String jsonUrl = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+                + "{\"next\":\"/p?x=1&token=abc\",\"items\":[{\"id\":1,\"owner\":\"alice\"}]}";
+        String redJsonUrl = Redactor.redact(jsonUrl);
+        check("json sibling array preserved", redJsonUrl.contains("\"items\"") && redJsonUrl.contains("alice"));
+
+        // A token inside a URL-valued response header is redacted.
+        String location = "HTTP/1.1 302 Found\r\nLocation: https://app.ex.com/cb?access_token=SEKRET&v=1\r\n\r\n";
+        String redLocation = Redactor.redact(location);
+        check("Location access_token redacted", !redLocation.contains("SEKRET"));
+        check("Location non-sensitive param kept", redLocation.contains("v=1"));
+    }
+
+    // ---- AiClient request body: reply-limit field name and omission ----
+
+    private static void requestBodyTests() {
+        System.out.println("AiClient (request body)");
+        check("openai host detected", AiClient.isOpenAiApi("https://api.openai.com/v1"));
+        check("other host not openai", !AiClient.isOpenAiApi("http://localhost:11434/v1"));
+        check("gemini compat not openai", !AiClient.isOpenAiApi(
+                "https://generativelanguage.googleapis.com/v1beta/openai"));
+
+        String openai = AiClient.requestBody(
+                AiSettings.snapshotOf(AiProvider.OPENAI, "https://api.openai.com/v1", "k", "m", "500", ""),
+                "sys", "usr");
+        check("openai uses max_completion_tokens", openai.contains("\"max_completion_tokens\":500")
+                && !openai.contains("\"max_tokens\""));
+
+        String local = AiClient.requestBody(
+                AiSettings.snapshotOf(AiProvider.OLLAMA, "http://localhost:11434/v1", "", "m", "500", ""),
+                "sys", "usr");
+        check("local uses max_tokens", local.contains("\"max_tokens\":500")
+                && !local.contains("max_completion_tokens"));
+
+        String noLimit = AiClient.requestBody(
+                AiSettings.snapshotOf(AiProvider.OPENAI, "https://api.openai.com/v1", "k", "m", "", ""),
+                "sys", "usr");
+        check("blank max tokens omits the field", !noLimit.contains("max_tokens")
+                && !noLimit.contains("max_completion_tokens"));
+
+        String withTemp = AiClient.requestBody(
+                AiSettings.snapshotOf(AiProvider.OLLAMA, "http://localhost:11434/v1", "", "m", "", "0.2"),
+                "sys", "usr");
+        check("temperature sent when set", withTemp.contains("\"temperature\":0.2"));
+    }
+
+    // ---- AiSettings parsing and validation ----
+
+    private static void settingsTests() {
+        System.out.println("AiSettings");
+        check("blank max tokens -> 0 (none)", AiSettings.parseMaxTokens("") == 0);
+        check("\"0\" max tokens -> 0", AiSettings.parseMaxTokens("0") == 0);
+        check("\"500\" max tokens -> 500", AiSettings.parseMaxTokens("500") == 500);
+        check("negative max tokens -> 0", AiSettings.parseMaxTokens("-5") == 0);
+        check("non-numeric max tokens -> 0", AiSettings.parseMaxTokens("abc") == 0);
+
+        check("blank temperature -> null", AiSettings.parseTemperature("") == null);
+        check("\"0.2\" temperature parsed", Double.valueOf(0.2).equals(AiSettings.parseTemperature("0.2")));
+        check("NaN temperature -> null", AiSettings.parseTemperature("NaN") == null);
+
+        check("blank max tokens valid", AiSettings.maxTokensProblem("") == null);
+        check("whole max tokens valid", AiSettings.maxTokensProblem("1024") == null);
+        check("negative max tokens flagged", AiSettings.maxTokensProblem("-1") != null);
+        check("fractional max tokens flagged", AiSettings.maxTokensProblem("1.5") != null);
+        check("temperature 0.2 valid", AiSettings.temperatureProblem("0.2") == null);
+        check("temperature 5 flagged", AiSettings.temperatureProblem("5") != null);
+    }
+
+    // ---- raw request well-formedness (the Repeater timeout fix) ----
+
+    private static void requestShapeTests() {
+        System.out.println("AiTasks.ensureRequestWellFormed");
+        String noBlankLine = "GET /a?x=1 HTTP/1.1\nHost: ex.com\nAccept: */*";
+        String fixed = AiTasks.ensureRequestWellFormed(noBlankLine);
+        check("CRLF line endings", fixed.contains("\r\n") && !fixed.contains("\n\n\r"));
+        check("header block terminated", fixed.endsWith("\r\n\r\n"));
+        check("no double terminator", !fixed.contains("\r\n\r\n\r\n"));
+
+        String withBody = "POST /a HTTP/1.1\r\nHost: ex.com\r\nContent-Type: text/plain\r\n\r\nhello=world";
+        String keptBody = AiTasks.ensureRequestWellFormed(withBody);
+        check("body preserved", keptBody.endsWith("\r\n\r\nhello=world"));
+        check("idempotent on well-formed request",
+                keptBody.equals(AiTasks.ensureRequestWellFormed(keptBody)));
+
+        String fenced = AiTasks.stripFences("```http\nGET / HTTP/1.1\nHost: ex.com\n```");
+        check("fence stripped leaves no backticks", !fenced.contains("`"));
+        check("stripped request can be made well-formed",
+                AiTasks.ensureRequestWellFormed(fenced).endsWith("\r\n\r\n"));
+    }
+
     // ---- HTTP client ----
 
     private static void httpTests() throws Exception {
@@ -151,6 +285,11 @@ public final class AiTests {
             responseStatus = 200;
             responseBody = "{\"choices\":[{\"message\":{\"content\":null,\"refusal\":\"cannot help\"}}]}";
             check("refusal is surfaced", errorFrom(base).toLowerCase().contains("declined"));
+
+            // 7b. empty answer because the model hit the reply limit while thinking (finish_reason=length)
+            responseStatus = 200;
+            responseBody = "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"\"}}]}";
+            check("length finish reason explained", errorFrom(base).toLowerCase().contains("reply limit"));
 
             // 8. no key configured -> request fails before any call
             boolean threw = false;
