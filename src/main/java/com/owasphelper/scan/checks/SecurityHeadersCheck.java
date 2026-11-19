@@ -11,9 +11,17 @@ import com.owasphelper.util.Http;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /** Security misconfiguration: flags missing defensive HTTP response headers on HTML documents. */
 public final class SecurityHeadersCheck implements Check {
+
+    // A page may set CSP with a <meta http-equiv> tag or the referrer policy with <meta name="referrer">,
+    // both of which browsers honour, so don't report those as missing when the tag is present.
+    private static final Pattern CSP_META = Pattern.compile(
+            "<meta\\b[^>]*http-equiv\\s*=\\s*[\"']?content-security-policy", Pattern.CASE_INSENSITIVE);
+    private static final Pattern REFERRER_META = Pattern.compile(
+            "<meta\\b[^>]*name\\s*=\\s*[\"']?referrer", Pattern.CASE_INSENSITIVE);
 
     @Override
     public String id() {
@@ -30,7 +38,7 @@ public final class SecurityHeadersCheck implements Check {
         }
 
         String csp = Http.headerValue(ctx.responseHeaders, "Content-Security-Policy");
-        if (isBlank(csp)) {
+        if (isBlank(csp) && !CSP_META.matcher(ctx.body).find()) {
             findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Missing Content-Security-Policy header")
                     .severity(AuditIssueSeverity.LOW)
                     .confidence(AuditIssueConfidence.FIRM)
@@ -70,7 +78,7 @@ public final class SecurityHeadersCheck implements Check {
                     .build());
         }
 
-        if (isBlank(Http.headerValue(ctx.responseHeaders, "Referrer-Policy"))) {
+        if (isBlank(Http.headerValue(ctx.responseHeaders, "Referrer-Policy")) && !REFERRER_META.matcher(ctx.body).find()) {
             findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Missing Referrer-Policy header")
                     .severity(AuditIssueSeverity.INFORMATION)
                     .confidence(AuditIssueConfidence.FIRM)

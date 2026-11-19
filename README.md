@@ -216,9 +216,11 @@ for live traffic. A status line under the toolbar shows progress.
 **Scan captured traffic** (all editions) re-runs the passive checks over everything Burp has already captured,
 its **Proxy history** and **Site map**, including pages you visited before loading the extension. It sends
 **no new requests** to the target, so it is safe to run any time. A dialog lets you limit it to Burp's target
-scope (on by default). New findings are added to the list; anything already listed is not duplicated. This is
-the same as selecting requests in Burp and choosing **Do passive scan**, but it also works in Burp Community,
-which has no such menu.
+scope (on by default). New findings are added to the list; anything already listed is not duplicated. Findings
+appear in the **OWASP Top 10** tab. Unlike Burp's own **Do passive scan**, this drives the dashboard directly
+and does **not** add entries to Burp's **Issues** list, but it also works in Burp Community, which has no
+scanner and no such menu. In Burp Professional, to populate the Issues list as well, select the requests in
+Burp and choose **Do passive scan**, which runs these same checks through Burp Scanner.
 
 **Crawl & scan site...** (Burp Professional only) hands a start URL to Burp's own scanner:
 
@@ -308,7 +310,9 @@ Out of the box it is set up for a **local model served by [Ollama](https://ollam
 machine (`http://localhost:11434/v1`, suggested model `qwen2.5-coder:7b`), so no API key is needed and **no
 finding data leaves your computer**. You can switch to a cloud provider in the settings if you prefer. The
 whole-list features send one request per finding or per captured request, so a local model can be slow; they
-are capped (60 findings for a review, 20 requests for a traffic scan) to keep a run bounded.
+are capped (60 findings for a review, 20 requests for a traffic scan) to keep a run bounded. A **Cancel AI
+task** button appears next to the status line while a review or traffic scan runs and stops it after the item
+in progress.
 
 ### Set it up
 
@@ -325,10 +329,18 @@ Open **AI ▾ → Settings...** on the **OWASP Top 10** tab and fill in:
 - **API key** — sent as a `Bearer` token. Leave it blank to read the `OWASP_HELPER_AI_KEY` environment
   variable instead, so the key is not written to disk (see below).
 - **Model** — a drop-down you can also type into. Click **Detect local AI** (see below) to fill it with the
-  models your running server actually has, or type a model name yourself. Model names change over time, so set
-  one that exists for you; the suggested values are only a starting point.
-- **Max tokens** — the longest reply, in tokens. Blank or `0` lets the provider decide.
-- **Temperature** — blank uses the provider default; lower is more focused (`0.2` suits security work).
+  models your running server actually has, or type a model name yourself. **Model names change over time and
+  providers retire old ones**, so the suggested values are only a starting point: set a model your account can
+  actually use. For a cloud provider, check its current model list if a request is rejected with an
+  "unknown model" error.
+- **Max tokens** — the longest reply, in tokens. **Leave it blank to let the provider decide**, which the
+  cloud presets do. Current cloud models think before answering and that thinking counts against this limit,
+  so a small cap can be used up before any answer is written, giving an empty reply; the extension reports
+  that clearly and tells you to raise or clear the cap. A number is still useful for a local model, to stop a
+  slow machine producing a very long reply (the local presets suggest `1024`). Sent to OpenAI's own API as
+  `max_completion_tokens` and to every other provider as `max_tokens`.
+- **Temperature** — blank uses the provider default; lower is more focused (`0.2` suits security work). Must
+  be between 0 and 2.
 
 **Detect local AI** asks a server running on your machine which models it has, so you don't have to remember
 or type model names, which is handy when you keep several. It probes the Base URL you entered and the usual

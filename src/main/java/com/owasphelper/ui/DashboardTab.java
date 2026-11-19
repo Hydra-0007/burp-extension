@@ -110,7 +110,8 @@ public final class DashboardTab implements FindingListener {
     private static final String NO_FINDINGS = "No findings yet. Browse the target through Burp.";
     private static final String SELECT_PROMPT = "<p>Select a finding to see details.</p>";
     private static final String AI_PROMPT = "<p>Select a finding, right-click it and choose "
-            + "<b>Ask AI about this finding</b>. Set up your own AI provider first with the <b>AI...</b> button.</p>";
+            + "<b>Ask AI about this finding</b>. Set up your own AI provider first from the "
+            + "<b>AI \u25be</b> menu.</p>";
     private static final String EXPORT_TITLE = "Export findings";
     private static final int REPEATER_TAB_NAME_LIMIT = 40;
     /** Most findings "Review listed findings" sends to the AI in one run, to bound a slow local model. */
@@ -148,6 +149,9 @@ public final class DashboardTab implements FindingListener {
     private final JButton scanCapturedButton = new JButton("Scan captured traffic");
     private final JButton crawlScanButton = new JButton("Crawl & scan site...");
     private final JLabel scanStatus = new JLabel(" ");
+    private final JButton cancelAiButton = new JButton("Cancel AI task");
+    /** The running whole-list AI task (review or discovery), so the Cancel button can stop it. */
+    private volatile SwingWorker<Void, Void> aiTaskWorker;
     /** Runs the on-demand scans; set by {@link #enableScanning} once the checks exist. */
     private WebsiteScanner webScanner;
     private volatile SwingWorker<String, Void> aiWorker;
@@ -313,11 +317,18 @@ public final class DashboardTab implements FindingListener {
         top.add(summary, BorderLayout.CENTER);
         top.add(buttons, BorderLayout.EAST);
 
-        // A second line under the toolbar for on-demand scan progress; blank when idle.
+        // A second line under the toolbar for on-demand scan progress; blank when idle. A Cancel button
+        // appears at its right only while a whole-list AI task is running.
         scanStatus.setForeground(new java.awt.Color(0x55, 0x55, 0x55));
+        cancelAiButton.setVisible(false);
+        cancelAiButton.setToolTipText("Stop the running AI task after the item in progress");
+        cancelAiButton.addActionListener(e -> cancelAiTask());
+        JPanel statusRow = new JPanel(new BorderLayout(6, 0));
+        statusRow.add(scanStatus, BorderLayout.CENTER);
+        statusRow.add(cancelAiButton, BorderLayout.EAST);
         JPanel north = new JPanel(new BorderLayout(0, 4));
         north.add(top, BorderLayout.CENTER);
-        north.add(scanStatus, BorderLayout.SOUTH);
+        north.add(statusRow, BorderLayout.SOUTH);
         return north;
     }
 
@@ -514,18 +525,24 @@ public final class DashboardTab implements FindingListener {
                     seeds = List.of();
                 }
                 int targets = seeds.size() + 1; // + the start URL (may already be among the seeds)
+                boolean seedInScope = isInScope(url);
                 Set<String> hosts = WebsiteScanner.distinctHosts(url, seeds);
                 String hostSummary = hosts.isEmpty()
                         ? "the target host"
                         : hosts.size() + " host" + (hosts.size() == 1 ? "" : "s") + ": "
                         + (hosts.size() <= 8 ? String.join(", ", hosts)
                         : String.join(", ", new ArrayList<>(hosts).subList(0, 8)) + ", ...");
+                String scopeNote = seedInScope
+                        ? ""
+                        : "\n\nNOTE: the start URL is NOT in Burp's target scope, but it is still attacked "
+                        + "because you entered it here. The scope filter only limits the site-map items above.";
                 String warning = "Active auditing sends REAL attack payloads.\n\n"
                         + "It will test up to " + targets + " request" + (targets == 1 ? "" : "s") + ":\n"
                         + "  - the start URL: " + url + "\n"
                         + "  - plus " + seeds.size() + " in-scope item" + (seeds.size() == 1 ? "" : "s")
                         + " from Burp's site map\n"
                         + "across " + hostSummary
+                        + scopeNote
                         + "\n\nOnly continue if you are authorized to test every one of these. Start the active scan?";
                 if (JOptionPane.showConfirmDialog(dialogParent(), warning, "Confirm active scan",
                         JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION) {
@@ -572,6 +589,31 @@ public final class DashboardTab implements FindingListener {
     /** Records one background action in the Activity log tab. Safe to call from any thread. */
     private void logActivity(String message) {
         activityLog.log(message);
+    }
+
+    /**
+     * Interrupts the running whole-list AI task (review or discovery). The task loops check for interruption
+     * between items and an interrupt also aborts the request in flight, so it stops within one item.
+     */
+    private void cancelAiTask() {
+        SwingWorker<Void, Void> worker = aiTaskWorker;
+        if (worker != null && !worker.isDone()) {
+            worker.cancel(true);
+            setScanStatus("Cancelling the AI task...");
+            logActivity("AI task cancellation requested.");
+        }
+    }
+
+    /** Marks a whole-list AI task as running: remembers it for Cancel and shows the Cancel button. */
+    private void startAiTask(SwingWorker<Void, Void> worker) {
+        aiTaskWorker = worker;
+        SwingUtilities.invokeLater(() -> cancelAiButton.setVisible(true));
+    }
+
+    /** Clears the running AI task and hides the Cancel button. Call from the task's done(). */
+    private void finishAiTask() {
+        aiTaskWorker = null;
+        SwingUtilities.invokeLater(() -> cancelAiButton.setVisible(false));
     }
 
     // ---- findings ----
@@ -874,15 +916,36 @@ public final class DashboardTab implements FindingListener {
     }
 
     private void sendToRepeater(Row row) {
-        HttpRequestResponse evidence = row == null ? null : evidence(row);
-        if (evidence == null || evidence.request() == null) {
+        if (row == null) {
             return;
         }
-        String name = row.finding.name();
-        if (name.length() > REPEATER_TAB_NAME_LIMIT) {
-            name = name.substring(0, REPEATER_TAB_NAME_LIMIT - 3) + "...";
-        }
-        api.repeater().sendToRepeater(evidence.request(), name);
+        final Row target = row;
+        // A restored row's evidence may be read from the project, so load it off the EDT.
+        new SwingWorker<HttpRequestResponse, Void>() {
+            @Override
+            protected HttpRequestResponse doInBackground() {
+                return evidence(target);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    HttpRequestResponse evidence = get();
+                    if (evidence == null || evidence.request() == null) {
+                        return;
+                    }
+                    String name = target.finding.name();
+                    if (name.length() > REPEATER_TAB_NAME_LIMIT) {
+                        name = name.substring(0, REPEATER_TAB_NAME_LIMIT - 3) + "...";
+                    }
+                    api.repeater().sendToRepeater(evidence.request(), name);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (ExecutionException | CancellationException e) {
+                    // couldn't read the saved request; nothing to send
+                }
+            }
+        }.execute();
     }
 
     private void copyUrl(Row row) {
@@ -917,10 +980,10 @@ public final class DashboardTab implements FindingListener {
                 + "</h2><p><i>Asking the AI provider&hellip;</i></p>"));
         aiOutput.setCaretPosition(0);
 
+        final Row target = row;
         final OwaspFinding finding = row.finding;
         final String host = row.host;
         final String url = row.url;
-        final HttpRequestResponse evidence = evidence(row);
         final OwaspEdition labels = edition.get();
         final AiSettings.Snapshot cfg = aiSettings.snapshot();
         logActivity("Ask AI about \"" + finding.name() + "\" (sent to " + cfg.model() + ").");
@@ -930,6 +993,9 @@ public final class DashboardTab implements FindingListener {
         SwingWorker<String, Void> worker = new SwingWorker<>() {
             @Override
             protected String doInBackground() throws AiException {
+                // Read a restored row's request/response from the project here, off the EDT, so a large
+                // saved message can't freeze Burp.
+                HttpRequestResponse evidence = evidence(target);
                 return AiClient.complete(cfg, FindingPrompt.systemMessage(),
                         FindingPrompt.userMessage(finding, labels, host, url, evidence));
             }
@@ -1026,7 +1092,7 @@ public final class DashboardTab implements FindingListener {
         setScanStatus("AI review: 0 of " + cap + "...");
         logActivity("AI review started: " + cap + " finding" + (cap == 1 ? "" : "s") + " sent to " + cfg.model()
                 + ".");
-        new SwingWorker<Void, Void>() {
+        SwingWorker<Void, Void> reviewWorker = new SwingWorker<>() {
             final int[] counts = new int[AiTasks.Verdict.values().length];
             int errors;
 
@@ -1035,7 +1101,7 @@ public final class DashboardTab implements FindingListener {
                 int done = 0;
                 for (Row row : rows) {
                     if (unloaded || Thread.currentThread().isInterrupted()) {
-                        break; // the extension is unloading
+                        break; // the extension is unloading or the user cancelled
                     }
                     AiTasks.Review review = null;
                     try {
@@ -1069,18 +1135,24 @@ public final class DashboardTab implements FindingListener {
             @Override
             protected void done() {
                 aiTaskRunning.set(false);
+                finishAiTask();
                 final int errs = errors;
+                final boolean cancelled = isCancelled();
                 SwingUtilities.invokeLater(() -> {
                     renderReviewSummary(rows, cfg, counts, errs);
-                    setScanStatus("AI review complete: " + cap + " finding" + (cap == 1 ? "" : "s") + " reviewed"
+                    setScanStatus("AI review " + (cancelled ? "cancelled" : "complete") + ": "
+                            + cap + " finding" + (cap == 1 ? "" : "s") + " reviewed"
                             + (errs > 0 ? " (" + errs + " failed)" : "") + ".");
                 });
-                logActivity("AI review finished: likely real " + counts[AiTasks.Verdict.LIKELY_REAL.ordinal()]
+                logActivity("AI review " + (cancelled ? "cancelled" : "finished")
+                        + ": likely real " + counts[AiTasks.Verdict.LIKELY_REAL.ordinal()]
                         + ", false positive " + counts[AiTasks.Verdict.LIKELY_FALSE_POSITIVE.ordinal()]
                         + ", uncertain " + counts[AiTasks.Verdict.UNCERTAIN.ordinal()]
                         + (errs > 0 ? ", failed " + errs : "") + ".");
             }
-        }.execute();
+        };
+        startAiTask(reviewWorker);
+        reviewWorker.execute();
     }
 
     private void renderReviewSummary(List<Row> rows, AiSettings.Snapshot cfg, int[] counts, int errors) {
@@ -1216,7 +1288,7 @@ public final class DashboardTab implements FindingListener {
         aiOutput.setCaretPosition(0);
         setScanStatus("AI analysis: 0 of " + items.size() + "...");
         logActivity("AI analysis started: " + items.size() + " " + source + " sent to " + cfg.model() + ".");
-        new SwingWorker<Void, Void>() {
+        SwingWorker<Void, Void> discoveryWorker = new SwingWorker<>() {
             int errors;
 
             @Override
@@ -1224,7 +1296,7 @@ public final class DashboardTab implements FindingListener {
                 int done = 0;
                 for (HttpRequestResponse rr : items) {
                     if (unloaded || Thread.currentThread().isInterrupted()) {
-                        break; // the extension is unloading
+                        break; // the extension is unloading or the user cancelled
                     }
                     try {
                         for (AiTasks.Lead lead : AiTasks.discover(cfg, rr)) {
@@ -1247,16 +1319,21 @@ public final class DashboardTab implements FindingListener {
             @Override
             protected void done() {
                 aiTaskRunning.set(false);
+                finishAiTask();
                 final int errs = errors;
+                final boolean cancelled = isCancelled();
                 SwingUtilities.invokeLater(() -> {
                     renderDiscoverySummary(items.size(), source, foundIssues, errs);
-                    setScanStatus("AI analysis complete: " + added.get() + " lead"
-                            + (added.get() == 1 ? "" : "s") + " added.");
+                    setScanStatus("AI analysis " + (cancelled ? "cancelled" : "complete") + ": "
+                            + added.get() + " lead" + (added.get() == 1 ? "" : "s") + " added.");
                 });
-                logActivity("AI analysis finished: " + added.get() + " lead" + (added.get() == 1 ? "" : "s")
+                logActivity("AI analysis " + (cancelled ? "cancelled" : "finished") + ": "
+                        + added.get() + " lead" + (added.get() == 1 ? "" : "s")
                         + " added" + (errs > 0 ? ", " + errs + " failed" : "") + ".");
             }
-        }.execute();
+        };
+        startAiTask(discoveryWorker);
+        discoveryWorker.execute();
     }
 
     private void renderDiscoverySummary(int count, String source, List<String> issues, int errors) {
@@ -1290,8 +1367,7 @@ public final class DashboardTab implements FindingListener {
         if (row == null || !ensureAiConfigured()) {
             return;
         }
-        final HttpRequestResponse ev = evidence(row);
-        if (ev == null || ev.request() == null) {
+        if (!hasEvidence(row)) {
             JOptionPane.showMessageDialog(dialogParent(), "This finding has no saved request to base a test on.",
                     "AI test request", JOptionPane.INFORMATION_MESSAGE);
             return;
@@ -1310,6 +1386,11 @@ public final class DashboardTab implements FindingListener {
         new SwingWorker<String, Void>() {
             @Override
             protected String doInBackground() throws AiException {
+                // Read a restored row's evidence off the EDT (it may live in the project file).
+                HttpRequestResponse ev = evidence(target);
+                if (ev == null || ev.request() == null) {
+                    throw new AiException("This finding has no saved request to base a test on.");
+                }
                 return AiTasks.testRequest(cfg, finding, labels, host, url, ev);
             }
 
@@ -1356,28 +1437,52 @@ public final class DashboardTab implements FindingListener {
                     "Send AI test request", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
-        HttpRequestResponse ev = evidence(row);
-        if (ev == null || ev.httpService() == null) {
-            JOptionPane.showMessageDialog(dialogParent(),
-                    "No target service is known for this finding, so the request can't be sent.",
-                    "Send AI test request", JOptionPane.INFORMATION_MESSAGE);
-            return;
-        }
-        try {
-            // The AI only saw redacted evidence, so its request carries "[redacted]" for Cookie,
-            // Authorization and similar. Put the real values back, or the test runs unauthenticated.
-            String raw = AiTasks.restoreRedactedHeaders(row.aiTestRequest, ev);
-            HttpRequest request = HttpRequest.httpRequest(ev.httpService(), raw);
-            String name = row.finding.name();
-            if (name.length() > REPEATER_TAB_NAME_LIMIT - 4) {
-                name = name.substring(0, REPEATER_TAB_NAME_LIMIT - 7) + "...";
+        final Row target = row;
+        // A restored row's evidence may be read from the project, so load it off the EDT, then build and
+        // send on the EDT in done().
+        new SwingWorker<HttpRequestResponse, Void>() {
+            @Override
+            protected HttpRequestResponse doInBackground() {
+                return evidence(target);
             }
-            api.repeater().sendToRepeater(request, "AI " + name);
-            logActivity("Sent AI test request to Repeater for \"" + row.finding.name() + "\".");
-        } catch (RuntimeException e) {
-            JOptionPane.showMessageDialog(dialogParent(), "Could not build the request to send: " + e.getMessage(),
-                    "Send AI test request", JOptionPane.ERROR_MESSAGE);
-        }
+
+            @Override
+            protected void done() {
+                HttpRequestResponse ev;
+                try {
+                    ev = get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (ExecutionException | CancellationException e) {
+                    ev = null;
+                }
+                if (ev == null || ev.httpService() == null) {
+                    JOptionPane.showMessageDialog(dialogParent(),
+                            "No target service is known for this finding, so the request can't be sent.",
+                            "Send AI test request", JOptionPane.INFORMATION_MESSAGE);
+                    return;
+                }
+                try {
+                    // The AI only saw redacted evidence, so its request carries "[redacted]" for Cookie,
+                    // Authorization and similar. Put the real values back, or the test runs unauthenticated.
+                    // ensureRequestWellFormed guarantees the blank line that ends the headers, so Repeater
+                    // doesn't hang waiting for more and return "408 Request Timeout".
+                    String raw = AiTasks.ensureRequestWellFormed(
+                            AiTasks.restoreRedactedHeaders(target.aiTestRequest, ev));
+                    HttpRequest request = HttpRequest.httpRequest(ev.httpService(), raw);
+                    String name = target.finding.name();
+                    if (name.length() > REPEATER_TAB_NAME_LIMIT - 4) {
+                        name = name.substring(0, REPEATER_TAB_NAME_LIMIT - 7) + "...";
+                    }
+                    api.repeater().sendToRepeater(request, "AI " + name);
+                    logActivity("Sent AI test request to Repeater for \"" + target.finding.name() + "\".");
+                } catch (RuntimeException e) {
+                    JOptionPane.showMessageDialog(dialogParent(), "Could not build the request to send: "
+                            + e.getMessage(), "Send AI test request", JOptionPane.ERROR_MESSAGE);
+                }
+            }
+        }.execute();
     }
 
     private static String causeMessage(ExecutionException ex) {
@@ -1416,6 +1521,10 @@ public final class DashboardTab implements FindingListener {
         SwingWorker<String, Void> worker = aiWorker;
         if (worker != null) {
             worker.cancel(true);
+        }
+        SwingWorker<Void, Void> task = aiTaskWorker;
+        if (task != null) {
+            task.cancel(true);
         }
     }
 
