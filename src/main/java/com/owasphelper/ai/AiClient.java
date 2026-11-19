@@ -9,8 +9,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 
 /**
  * Sends a chat-completion request to an OpenAI-compatible endpoint and returns the reply text. Uses the
@@ -21,9 +23,30 @@ public final class AiClient {
 
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(20);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(90);
+    private static final Duration LIST_TIMEOUT = Duration.ofSeconds(10);
     private static final int MAX_ERROR_CHARS = 300;
 
+    /**
+     * One client is shared across all calls. Building a new {@link HttpClient} per request leaks a
+     * connection pool and thread each time, so it is created once, lazily, and reused.
+     */
+    private static volatile HttpClient sharedClient;
+
     private AiClient() {
+    }
+
+    private static HttpClient client() {
+        HttpClient local = sharedClient;
+        if (local == null) {
+            synchronized (AiClient.class) {
+                local = sharedClient;
+                if (local == null) {
+                    local = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).build();
+                    sharedClient = local;
+                }
+            }
+        }
+        return local;
     }
 
     /**
@@ -33,10 +56,10 @@ public final class AiClient {
      */
     public static String complete(Snapshot cfg, String systemMessage, String userMessage) throws AiException {
         if (cfg == null || cfg.baseUrl().isBlank()) {
-            throw new AiException("No AI endpoint is configured. Set one with the AI... button.");
+            throw new AiException("No AI endpoint is configured. Set one in AI \u25be \u2192 Settings...");
         }
         if (cfg.model().isBlank()) {
-            throw new AiException("No AI model is configured. Set one with the AI... button.");
+            throw new AiException("No AI model is configured. Set one in AI \u25be \u2192 Settings...");
         }
 
         String body = requestBody(cfg, systemMessage, userMessage);
@@ -48,10 +71,9 @@ public final class AiClient {
             request.header("Authorization", "Bearer " + cfg.apiKey());
         }
 
-        HttpClient client = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).build();
         HttpResponse<String> response;
         try {
-            response = client.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            response = client().send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (java.net.http.HttpConnectTimeoutException e) {
             throw new AiException("Timed out connecting to the AI endpoint. Check the base URL and your network.", e);
         } catch (java.io.IOException e) {
@@ -68,11 +90,104 @@ public final class AiClient {
         return extractContent(response.body());
     }
 
-    private static URI endpoint(String baseUrl) throws AiException {
-        String base = baseUrl.trim();
-        while (base.endsWith("/")) {
-            base = base.substring(0, base.length() - 1);
+    /**
+     * Lists the model names the endpoint reports, via {@code GET <base>/models} (the OpenAI-compatible
+     * endpoint Ollama, LM Studio, OpenAI and others all expose). Used by the "Detect local AI" button so
+     * the user can pick from the models actually installed rather than typing a name.
+     *
+     * @return the model ids, sorted, never null (may be empty if the endpoint reports none)
+     * @throws AiException if the endpoint can't be reached or the reply can't be read
+     */
+    public static List<String> listModels(String baseUrl, String apiKey) throws AiException {
+        if (baseUrl == null || baseUrl.isBlank()) {
+            throw new AiException("No AI endpoint is configured.");
         }
+        HttpRequest.Builder request = HttpRequest.newBuilder(modelsEndpoint(baseUrl))
+                .timeout(LIST_TIMEOUT)
+                .header("Accept", "application/json")
+                .GET();
+        if (apiKey != null && !apiKey.isBlank()) {
+            request.header("Authorization", "Bearer " + apiKey.trim());
+        }
+
+        HttpResponse<String> response;
+        try {
+            response = client().send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (java.net.http.HttpConnectTimeoutException e) {
+            throw new AiException("Timed out connecting to " + baseUrl + ". Is the AI server running?", e);
+        } catch (java.io.IOException e) {
+            throw new AiException("Could not reach " + baseUrl + ": " + e.getMessage(), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AiException("The request was interrupted.", e);
+        }
+
+        int status = response.statusCode();
+        if (status < 200 || status >= 300) {
+            throw new AiException("The endpoint returned HTTP " + status + ": " + errorMessage(response.body()));
+        }
+        return parseModelList(response.body());
+    }
+
+    /** Pulls the model ids out of an OpenAI-style {@code {"data":[{"id":...}]}} list. */
+    private static List<String> parseModelList(String responseBody) throws AiException {
+        Object root;
+        try {
+            root = Json.parse(responseBody);
+        } catch (Json.JsonException e) {
+            throw new AiException("The endpoint returned an unreadable model list: " + snippet(responseBody));
+        }
+        Map<String, Object> obj = Json.asObject(root);
+        List<Object> data = obj == null ? null : Json.asArray(obj.get("data"));
+        if (data == null) {
+            // Some servers return {"models":[...]} or a bare array; accept those too.
+            data = obj == null ? Json.asArray(root) : Json.asArray(obj.get("models"));
+        }
+        if (data == null) {
+            throw new AiException("The endpoint returned no model list: " + snippet(responseBody));
+        }
+        TreeSet<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (Object element : data) {
+            Map<String, Object> entry = Json.asObject(element);
+            String id = entry == null ? Json.asString(element) : firstNonBlank(
+                    Json.asString(entry.get("id")), Json.asString(entry.get("name")),
+                    Json.asString(entry.get("model")));
+            if (id != null && !id.isBlank()) {
+                names.add(id.trim());
+            }
+        }
+        return new ArrayList<>(names);
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    private static URI modelsEndpoint(String baseUrl) throws AiException {
+        String base = trimTrailingSlashes(baseUrl.trim());
+        String url = base.endsWith("/models") ? base : base + "/models";
+        try {
+            return URI.create(url);
+        } catch (IllegalArgumentException e) {
+            throw new AiException("The AI base URL is not valid: " + baseUrl);
+        }
+    }
+
+    private static String trimTrailingSlashes(String base) {
+        String b = base;
+        while (b.endsWith("/")) {
+            b = b.substring(0, b.length() - 1);
+        }
+        return b;
+    }
+
+    private static URI endpoint(String baseUrl) throws AiException {
+        String base = trimTrailingSlashes(baseUrl.trim());
         String url = base.endsWith("/chat/completions") ? base : base + "/chat/completions";
         try {
             return URI.create(url);

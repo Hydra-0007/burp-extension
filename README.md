@@ -222,16 +222,24 @@ which has no such menu.
 
 **Crawl & scan site...** (Burp Professional only) hands a start URL to Burp's own scanner:
 
-- Burp **crawls** the site from that URL, visiting pages and following links, and the passive checks run on
-  everything it finds.
+- Burp **crawls** the site from that URL, visiting pages and following links, adding what it finds to Burp's
+  site map. The Montoya crawl runs no checks of its own, so once the crawl settles this extension runs its
+  **passive** checks over everything Burp has then captured (Proxy history and site map), and new findings
+  appear in the **OWASP Top 10** tab. A status line reports progress.
 - Tick **Also actively audit** to additionally run an **active** scan, which sends real attack payloads
   (SQL-injection probes, the reflected-XSS canary, and Burp's own active checks) against the start URL and the
-  in-scope site map. A second confirmation is required, because this attacks the target.
+  in-scope site map. A second confirmation is required, because this attacks the target. That confirmation now
+  states exactly how many requests will be attacked and across how many hosts, not just the start URL, so you
+  can see the blast radius before you agree.
 
 Both crawling and active auditing send traffic to the site, so the button is disabled in Burp Community (no
 scanner) and both actions warn you to only scan targets you are authorized to test. Burp runs the crawl and
 audit in its own task engine: watch progress on Burp's **Dashboard**, and findings arrive in the **OWASP Top
 10** tab and the **Issues** list as the scan proceeds.
+
+> The passive pass after a crawl waits for the crawl to settle using Burp's crawl request count, because the
+> Montoya API has no crawl-completion callback. On a long crawl it runs once the count stops rising; verify
+> the timing suits your target.
 
 > This extension's checks look for indicators in traffic. They do not find logic flaws such as broken access
 > control (IDOR), authentication bypass or privilege escalation. Test those by hand in Repeater and Intruder.
@@ -316,10 +324,19 @@ Open **AI ▾ → Settings...** on the **OWASP Top 10** tab and fill in:
   - **Custom** — any other OpenAI-compatible endpoint (a local gateway, a proxy, another vendor)
 - **API key** — sent as a `Bearer` token. Leave it blank to read the `OWASP_HELPER_AI_KEY` environment
   variable instead, so the key is not written to disk (see below).
-- **Model** — the model name your account can use. These change over time, so set one that exists for you;
-  the suggested values are only a starting point.
+- **Model** — a drop-down you can also type into. Click **Detect local AI** (see below) to fill it with the
+  models your running server actually has, or type a model name yourself. Model names change over time, so set
+  one that exists for you; the suggested values are only a starting point.
 - **Max tokens** — the longest reply, in tokens. Blank or `0` lets the provider decide.
 - **Temperature** — blank uses the provider default; lower is more focused (`0.2` suits security work).
+
+**Detect local AI** asks a server running on your machine which models it has, so you don't have to remember
+or type model names, which is handy when you keep several. It probes the Base URL you entered and the usual
+local ports (Ollama `11434`, LM Studio `1234`, Jan `1337`, llama.cpp/LocalAI `8080`) for an OpenAI-compatible
+`/models` list. The first one that answers fills in its Base URL and loads its models into the **Model**
+drop-down, with the first selected; pick another if you like, then **Save**. If nothing answers, start your
+server (for example `ollama serve`) or type the Base URL, then try again. Detection only reads the model
+list; it sends no finding data.
 
 Click **Test connection** to send one tiny prompt and check the setup. Settings are saved in Burp's user
 preferences, so they survive restarts.
@@ -354,9 +371,15 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
 
 - It runs **only when you click**. Nothing is sent while you browse.
 - Each request contains just one finding (or one captured request, for "Find issues in captured traffic") with
-  its request and response, with **`Cookie`, `Set-Cookie`, `Authorization` and similar headers blanked**,
-  common **secrets redacted** (API keys, bearer tokens, private keys, JWTs) and the messages **truncated**.
-  Reports and prompts never include your full session.
+  its request and response, with **sensitive headers blanked** (`Cookie`, `Set-Cookie`, `Authorization`, CSRF
+  and session headers), **sensitively-named parameters blanked** in the URL query string and in form and JSON
+  bodies (for example `password`, `token`, `otp`, `sessionid`), common **secret token shapes redacted** (API
+  keys, bearer tokens, private keys, JWTs), and the messages **truncated**. Reports and prompts never include
+  your full session. This applies even with a local model, because an AI-suggested finding's text can be
+  exported to a report.
+- When you send an AI-built test request to Repeater, the redacted `Cookie` and `Authorization` header values
+  are restored from the original request, so the test runs authenticated. The body can still be redacted or
+  truncated, so review it before sending.
 - The request goes **straight to the provider you configured, not through Burp's proxy**, so it doesn't show
   up in your target's history.
 - The AI's answer is shown as plain text (HTML-escaped) and can be wrong — treat it as a lead, and confirm

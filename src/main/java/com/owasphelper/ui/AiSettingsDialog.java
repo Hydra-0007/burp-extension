@@ -4,8 +4,11 @@ import com.owasphelper.ai.AiClient;
 import com.owasphelper.ai.AiProvider;
 import com.owasphelper.ai.AiSettings;
 
+import com.owasphelper.ai.AiException;
+
 import javax.swing.BorderFactory;
 import javax.swing.Box;
+import javax.swing.DefaultComboBoxModel;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
@@ -24,6 +27,8 @@ import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
 import java.awt.Window;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 
 /**
@@ -43,19 +48,21 @@ public final class AiSettingsDialog {
         JCheckBox enabled = new JCheckBox("Enable the AI assistant", settings.isEnabled());
         JComboBox<AiProvider> provider = new JComboBox<>(AiProvider.values());
         JTextField baseUrl = new JTextField(32);
-        JTextField model = new JTextField(32);
+        JComboBox<String> model = new JComboBox<>();
+        model.setEditable(true);
         JPasswordField apiKey = new JPasswordField(32);
         JTextField maxTokens = new JTextField(8);
         JTextField temperature = new JTextField(8);
 
         provider.setSelectedItem(settings.provider());
         baseUrl.setText(settings.baseUrl());
-        model.setText(settings.model());
+        setModelText(model, settings.model());
         apiKey.setText(settings.apiKey());
         maxTokens.setText(settings.maxTokens());
         temperature.setText(settings.temperature());
 
-        model.setToolTipText("Model name your account can use. These change over time, so set one that exists for you.");
+        model.setToolTipText("Model name your provider can use. Click \"Detect local AI\" to list the models "
+                + "your running server has, or type one.");
         apiKey.setToolTipText("Sent as a Bearer token. Leave blank to use the " + AiSettings.KEY_ENV_VAR
                 + " environment variable instead, so the key is not written to disk.");
         maxTokens.setToolTipText("Maximum reply length in tokens. Blank or 0 lets the provider decide.");
@@ -66,7 +73,7 @@ public final class AiSettingsDialog {
             AiProvider p = (AiProvider) provider.getSelectedItem();
             if (p != null) {
                 baseUrl.setText(p.defaultBaseUrl());
-                model.setText(p.defaultModel());
+                setModelText(model, p.defaultModel());
             }
         });
 
@@ -103,15 +110,59 @@ public final class AiSettingsDialog {
         c.fill = GridBagConstraints.HORIZONTAL;
         form.add(new JScrollPane(status), c);
 
+        JButton detect = new JButton("Detect local AI");
+        detect.setToolTipText("Look for an AI server running on this machine (Ollama, LM Studio, ...) and list "
+                + "its models");
         JButton test = new JButton("Test connection");
         JButton save = new JButton("Save");
         JButton cancel = new JButton("Cancel");
+
+        detect.addActionListener(e -> {
+            detect.setEnabled(false);
+            status.setText("Looking for a local AI server...");
+            final String enteredBase = baseUrl.getText();
+            final String key = new String(apiKey.getPassword());
+            new SwingWorker<Detection, Void>() {
+                @Override
+                protected Detection doInBackground() {
+                    return detectLocalAi(enteredBase, key);
+                }
+
+                @Override
+                protected void done() {
+                    try {
+                        Detection d = get();
+                        if (d == null) {
+                            status.setText("No local AI server found on the usual ports. Start one (for example "
+                                    + "'ollama serve'), or enter its Base URL above, then try again.");
+                        } else {
+                            baseUrl.setText(d.baseUrl());
+                            fillModels(model, d.models());
+                            if (d.models().isEmpty()) {
+                                status.setText("Reached a server at " + d.baseUrl() + " but it reports no models. "
+                                        + "Pull one (for example 'ollama pull qwen2.5-coder:7b'), then detect again.");
+                            } else {
+                                status.setText("Found " + d.models().size() + " model(s) at " + d.baseUrl()
+                                        + ". Selected \"" + modelText(model) + "\"; pick another from the Model list "
+                                        + "if you prefer, then Save.");
+                            }
+                        }
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    } catch (ExecutionException ex) {
+                        status.setText("Detection failed: " + causeMessage(ex));
+                    } finally {
+                        detect.setEnabled(true);
+                    }
+                }
+            }.execute();
+        });
 
         test.addActionListener(e -> {
             test.setEnabled(false);
             status.setText("Testing...");
             AiSettings.Snapshot cfg = AiSettings.snapshotOf((AiProvider) provider.getSelectedItem(),
-                    baseUrl.getText(), new String(apiKey.getPassword()), model.getText(),
+                    baseUrl.getText(), new String(apiKey.getPassword()), modelText(model),
                     maxTokens.getText(), temperature.getText());
             new SwingWorker<String, Void>() {
                 @Override
@@ -138,13 +189,15 @@ public final class AiSettingsDialog {
 
         save.addActionListener(e -> {
             settings.update(enabled.isSelected(), (AiProvider) provider.getSelectedItem(), baseUrl.getText(),
-                    new String(apiKey.getPassword()), model.getText(), maxTokens.getText(), temperature.getText());
+                    new String(apiKey.getPassword()), modelText(model), maxTokens.getText(), temperature.getText());
             dialog.dispose();
         });
         cancel.addActionListener(e -> dialog.dispose());
 
         Box buttons = Box.createHorizontalBox();
         buttons.setBorder(BorderFactory.createEmptyBorder(0, 10, 10, 10));
+        buttons.add(detect);
+        buttons.add(Box.createHorizontalStrut(6));
         buttons.add(test);
         buttons.add(Box.createHorizontalGlue());
         buttons.add(save);
@@ -174,5 +227,85 @@ public final class AiSettingsDialog {
         form.add(field, c);
         c.weightx = 0;
         return row + 1;
+    }
+
+    // ---- local-AI detection and the model picker ----
+
+    /** A reachable AI endpoint and the models it reports. */
+    private record Detection(String baseUrl, List<String> models) {
+    }
+
+    /**
+     * Probes the entered base URL (if any) and the usual local AI ports for an OpenAI-compatible
+     * {@code /models} list. Returns the first endpoint that responds, preferring one that lists models;
+     * null if none respond. Runs off the Swing thread.
+     */
+    private static Detection detectLocalAi(String enteredBase, String apiKey) {
+        String entered = enteredBase == null ? "" : enteredBase.trim();
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+        if (!entered.isEmpty()) {
+            candidates.add(entered);
+        }
+        candidates.add("http://localhost:11434/v1"); // Ollama
+        candidates.add("http://127.0.0.1:11434/v1");
+        candidates.add("http://localhost:1234/v1");  // LM Studio
+        candidates.add("http://localhost:1337/v1");  // Jan
+        candidates.add("http://localhost:8080/v1");  // llama.cpp / LocalAI
+
+        Detection reachableButEmpty = null;
+        for (String base : candidates) {
+            // Only send the key to the endpoint the user actually configured; never leak it to the other
+            // well-known local probes (local servers such as Ollama need no key anyway).
+            String keyForBase = base.equals(entered) ? apiKey : "";
+            try {
+                List<String> models = AiClient.listModels(base, keyForBase);
+                if (!models.isEmpty()) {
+                    return new Detection(base, models);
+                }
+                if (reachableButEmpty == null) {
+                    reachableButEmpty = new Detection(base, models);
+                }
+            } catch (AiException ignored) {
+                // not running at this candidate; try the next
+            }
+        }
+        return reachableButEmpty;
+    }
+
+    /** Replaces the model dropdown's contents, keeping it editable so a custom name can still be typed. */
+    private static void fillModels(JComboBox<String> model, List<String> models) {
+        DefaultComboBoxModel<String> listModel = new DefaultComboBoxModel<>();
+        for (String name : models) {
+            listModel.addElement(name);
+        }
+        model.setModel(listModel);
+        model.setEditable(true);
+        if (!models.isEmpty()) {
+            model.setSelectedIndex(0);
+        }
+    }
+
+    /** The model name the user chose or typed in the editable combo. */
+    private static String modelText(JComboBox<String> model) {
+        Object item = model.isEditable() && model.getEditor() != null
+                ? model.getEditor().getItem() : model.getSelectedItem();
+        return item == null ? "" : item.toString().trim();
+    }
+
+    /** Shows {@code value} in the editable combo as the current selection. */
+    private static void setModelText(JComboBox<String> model, String value) {
+        String v = value == null ? "" : value;
+        model.setSelectedItem(v);
+        if (model.getEditor() != null) {
+            model.getEditor().setItem(v);
+        }
+    }
+
+    private static String causeMessage(ExecutionException ex) {
+        Throwable cause = ex.getCause();
+        if (cause == null) {
+            return ex.toString();
+        }
+        return cause.getMessage() == null ? cause.toString() : cause.getMessage();
     }
 }

@@ -1,5 +1,6 @@
 package com.owasphelper.ai;
 
+import burp.api.montoya.http.message.HttpHeader;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.http.message.responses.HttpResponse;
@@ -13,6 +14,7 @@ import com.owasphelper.util.Html;
 import com.owasphelper.util.Json;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -193,6 +195,68 @@ public final class AiTasks {
         return stripFences(AiClient.complete(cfg, system, user));
     }
 
+    /**
+     * Puts real header values back into a raw request the AI produced. The AI only ever sees redacted
+     * evidence, so its request carries {@code [redacted]} in place of {@code Cookie}, {@code Authorization}
+     * and similar headers; sent as-is the test would run unauthenticated and look like a false negative.
+     * Any header line in {@code aiRequest} whose value is the redaction marker is replaced with that
+     * header's value from the original request.
+     *
+     * <p>Only headers are restored. A redacted or truncated body cannot be reconstructed, so the caller
+     * should warn the user to check the body before sending.</p>
+     */
+    public static String restoreRedactedHeaders(String aiRequest, HttpRequestResponse original) {
+        if (aiRequest == null || aiRequest.isBlank() || original == null) {
+            return aiRequest;
+        }
+        HttpRequest orig;
+        try {
+            orig = original.request();
+        } catch (RuntimeException e) {
+            return aiRequest;
+        }
+        if (orig == null) {
+            return aiRequest;
+        }
+        Map<String, String> originalHeaders = new LinkedHashMap<>();
+        try {
+            for (HttpHeader h : orig.headers()) {
+                if (h != null && h.name() != null && h.value() != null) {
+                    originalHeaders.putIfAbsent(h.name().toLowerCase(Locale.ROOT), h.value());
+                }
+            }
+        } catch (RuntimeException e) {
+            return aiRequest;
+        }
+
+        String[] lines = aiRequest.split("\n", -1);
+        StringBuilder out = new StringBuilder(aiRequest.length());
+        boolean inHeaders = true;
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            boolean cr = line.endsWith("\r");
+            String bare = cr ? line.substring(0, line.length() - 1) : line;
+            if (inHeaders && i > 0) {
+                if (bare.isEmpty()) {
+                    inHeaders = false;
+                } else {
+                    int colon = bare.indexOf(':');
+                    if (colon > 0 && "[redacted]".equals(bare.substring(colon + 1).trim())) {
+                        String real = originalHeaders.get(bare.substring(0, colon).trim().toLowerCase(Locale.ROOT));
+                        if (real != null) {
+                            line = bare.substring(0, colon) + ": " + real + (cr ? "\r" : "");
+                        }
+                    }
+                }
+            }
+            out.append(line);
+            if (i < lines.length - 1) {
+                out.append('\n');
+            }
+        }
+        return out.toString();
+    }
+
     // ---- shared prompt helpers ----
 
     private static String findingJson(OwaspFinding finding, OwaspEdition edition, String host, String url) {
@@ -275,7 +339,7 @@ public final class AiTasks {
                 if (depth == 0) {
                     try {
                         return Json.parse(text.substring(start, i + 1));
-                    } catch (Json.JsonException e) {
+                    } catch (RuntimeException e) {
                         return null;
                     }
                 }

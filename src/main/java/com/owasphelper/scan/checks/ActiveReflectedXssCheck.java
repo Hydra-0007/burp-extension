@@ -80,10 +80,13 @@ public final class ActiveReflectedXssCheck {
             }
 
             boolean htmlResponse = isHtml(checkRr.response().headers());
-            // If the canary is immediately followed by a raw '<', our angle bracket survived unencoded.
-            boolean angleBracketSurvived = body.contains(canary + "<");
+            // A raw '<' after the canary is only exploitable in a context where it can start markup. A raw
+            // '<' inside a quoted attribute value (with the quotes encoded) cannot, so require the reflection
+            // to be in HTML text context, or in a tag where a quote also survived to break out. This avoids
+            // reporting High/Firm XSS for a '<' that the browser treats as literal text.
+            boolean exploitable = htmlResponse && isExploitableAngleBracket(body, canary);
 
-            if (htmlResponse && angleBracketSurvived) {
+            if (exploitable) {
                 String url = baseRequestResponse.request().url();
                 String pointName = insertionPoint.name() == null ? "" : insertionPoint.name();
                 // One issue per insertion point: the name carries the parameter, so consolidateIssues and
@@ -162,6 +165,48 @@ public final class ActiveReflectedXssCheck {
         } catch (RuntimeException ignored) {
             // dashboard notification must never break scanning
         }
+    }
+
+    /**
+     * True if the canary is followed by a raw {@code <} that could actually start markup. In HTML text
+     * context a raw {@code <} can open a tag (for example {@code <script>}). Inside a tag it can only be
+     * abused if a quote also survived to break out of the attribute value, so a {@code <} whose
+     * surrounding quotes were encoded is treated as non-exploitable.
+     */
+    private static boolean isExploitableAngleBracket(String body, String canary) {
+        int from = 0;
+        while (true) {
+            int marker = body.indexOf(canary, from);
+            if (marker < 0) {
+                return false;
+            }
+            int afterCanary = marker + canary.length();
+            if (afterCanary < body.length() && body.charAt(afterCanary) == '<') {
+                if (inTextContext(body, marker)) {
+                    return true; // raw '<' in text can start a tag
+                }
+                int afterBracket = afterCanary + 1;
+                if (afterBracket < body.length()
+                        && (body.charAt(afterBracket) == '"' || body.charAt(afterBracket) == '\'')) {
+                    return true; // inside a tag, but a quote survived too -> attribute break-out
+                }
+            }
+            from = marker + 1;
+        }
+    }
+
+    /** Whether the reflection at {@code idx} sits in HTML text (not inside an open tag). */
+    private static boolean inTextContext(String body, int idx) {
+        for (int i = idx - 1; i >= 0; i--) {
+            char c = body.charAt(i);
+            if (c == '>') {
+                return true; // the last tag already closed
+            }
+            if (c == '<') {
+                return false; // we are inside an open tag
+            }
+        }
+        return true; // nothing before it: treat as text
     }
 
     private static boolean isHtml(List<HttpHeader> headers) {

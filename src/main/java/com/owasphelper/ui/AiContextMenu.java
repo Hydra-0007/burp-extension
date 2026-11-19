@@ -38,9 +38,16 @@ public final class AiContextMenu implements ContextMenuItemsProvider {
         if (requests.isEmpty()) {
             return List.of();
         }
-        String label = requests.size() == 1
-                ? "Analyze request with AI"
-                : "Analyze " + requests.size() + " requests with AI";
+        int limit = DashboardTab.AI_DISCOVER_LIMIT;
+        String label;
+        if (requests.size() == 1) {
+            label = "Analyze request with AI";
+        } else if (requests.size() <= limit) {
+            label = "Analyze " + requests.size() + " requests with AI";
+        } else {
+            // Only the first `limit` are actually sent; say so instead of over-promising.
+            label = "Analyze first " + limit + " of " + requests.size() + " requests with AI";
+        }
         JMenuItem item = new JMenuItem(label);
         item.setToolTipText("Send the request(s) to your AI provider to look for issues (OWASP Top 10 Helper)");
         item.addActionListener(e -> analyzer.analyze(requests));

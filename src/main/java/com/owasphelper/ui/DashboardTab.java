@@ -72,6 +72,7 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -104,7 +105,8 @@ import java.util.function.Supplier;
  */
 public final class DashboardTab implements FindingListener {
 
-    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
+    // Includes the date so findings seen on different days sort chronologically and are told apart.
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final String NO_FINDINGS = "No findings yet. Browse the target through Burp.";
     private static final String SELECT_PROMPT = "<p>Select a finding to see details.</p>";
     private static final String AI_PROMPT = "<p>Select a finding, right-click it and choose "
@@ -114,7 +116,7 @@ public final class DashboardTab implements FindingListener {
     /** Most findings "Review listed findings" sends to the AI in one run, to bound a slow local model. */
     private static final int AI_REVIEW_LIMIT = 60;
     /** Most captured requests "Find issues in captured traffic" sends to the AI in one run. */
-    private static final int AI_DISCOVER_LIMIT = 20;
+    static final int AI_DISCOVER_LIMIT = 20;
 
     private final MontoyaApi api;
     private final Scope scope;
@@ -148,7 +150,7 @@ public final class DashboardTab implements FindingListener {
     private final JLabel scanStatus = new JLabel(" ");
     /** Runs the on-demand scans; set by {@link #enableScanning} once the checks exist. */
     private WebsiteScanner webScanner;
-    private SwingWorker<String, Void> aiWorker;
+    private volatile SwingWorker<String, Void> aiWorker;
     private final Map<String, Row> rowsByKey = new HashMap<>();
     /**
      * Rows whose evidence is already on disk: first sightings copied to a temp file, and rows restored from
@@ -158,6 +160,8 @@ public final class DashboardTab implements FindingListener {
     private boolean inScopeOnly;
     /** The row the open right-click menu acts on. */
     private Row menuRow;
+    /** Set when the extension unloads, so in-flight AI loops stop instead of running on. */
+    private volatile boolean unloaded;
 
     /**
      * @param api        Burp's API, for the target scope, message viewers, Repeater and dialog parent
@@ -173,6 +177,8 @@ public final class DashboardTab implements FindingListener {
         this.store = Objects.requireNonNull(store, "store");
         this.model = new FindingTableModel(edition);
         this.sorter = new TableRowSorter<>(model);
+        // Sort the Severity column by risk (High, Medium, Low, Information), not alphabetically.
+        this.sorter.setComparator(1, Comparator.comparingInt(v -> severityRank(String.valueOf(v))));
         this.inScopeFilter = new RowFilter<>() {
             @Override
             public boolean include(Entry<? extends FindingTableModel, ? extends Integer> entry) {
@@ -414,14 +420,48 @@ public final class DashboardTab implements FindingListener {
 
     /** Option B: ask Burp to crawl, and optionally actively audit, a site. Burp Professional only. */
     private void crawlScanSite() {
-        if (webScanner == null) {
+        if (webScanner == null || webScanner.isBusy()) {
+            if (webScanner != null) {
+                JOptionPane.showMessageDialog(dialogParent(), "A scan is already running. Wait for it to finish.",
+                        "Crawl & scan site", JOptionPane.INFORMATION_MESSAGE);
+            }
             return;
         }
-        JTextField urlField = new JTextField(webScanner.suggestSeedUrl(), 28);
+        crawlScanButton.setEnabled(false);
+        setScanStatus("Reading Burp's site map...");
+        // suggestSeedUrl() reads the site map and proxy history, so compute it off the EDT (item: large
+        // projects must not freeze Burp), then show the dialog.
+        new SwingWorker<String, Void>() {
+            @Override
+            protected String doInBackground() {
+                return webScanner.suggestSeedUrl();
+            }
+
+            @Override
+            protected void done() {
+                setScanStatus(" ");
+                String suggestion;
+                try {
+                    suggestion = get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    crawlScanButton.setEnabled(true);
+                    return;
+                } catch (ExecutionException e) {
+                    suggestion = "";
+                }
+                showCrawlDialog(suggestion);
+            }
+        }.execute();
+    }
+
+    /** Shows the crawl dialog (on the EDT); on confirm, routes to the passive or the active path. */
+    private void showCrawlDialog(String suggestion) {
+        JTextField urlField = new JTextField(suggestion, 28);
         JCheckBox activeBox = new JCheckBox("Also actively audit (sends attack payloads)");
         Object[] message = {
-                "Burp will crawl the site from this URL and run the checks on every page it finds.",
-                "Only scan targets you own or are authorized to test.",
+                "Burp crawls the site from this URL. When the crawl settles, this extension runs its passive",
+                "checks over everything Burp captured. Only scan targets you own or are authorized to test.",
                 " ",
                 "Start URL:",
                 urlField,
@@ -430,26 +470,80 @@ public final class DashboardTab implements FindingListener {
         int choice = JOptionPane.showConfirmDialog(dialogParent(), message, "Crawl & scan site",
                 JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
         if (choice != JOptionPane.OK_OPTION) {
+            crawlScanButton.setEnabled(true);
+            setScanStatus(" ");
             return;
         }
         String url = urlField.getText() == null ? "" : urlField.getText().trim();
         if (url.isEmpty()) {
+            crawlScanButton.setEnabled(true);
             JOptionPane.showMessageDialog(dialogParent(), "Enter a start URL.", "Crawl & scan site",
                     JOptionPane.WARNING_MESSAGE);
             return;
         }
-        boolean active = activeBox.isSelected();
-        if (active && JOptionPane.showConfirmDialog(dialogParent(),
-                "Active auditing sends real attack payloads to:\n" + url
-                        + "\n\nOnly continue if you are authorized to test this target. Start the active scan?",
-                "Confirm active scan", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE)
-                != JOptionPane.YES_OPTION) {
-            return;
+        if (activeBox.isSelected()) {
+            confirmActiveAuditThenStart(url);
+        } else {
+            startCrawl(url, false, List.of());
         }
+    }
+
+    /**
+     * Before an active audit, work out exactly what it will attack (the start URL plus the in-scope site
+     * map) off the EDT, then show a confirmation that names the real blast radius rather than one URL.
+     */
+    private void confirmActiveAuditThenStart(String url) {
+        setScanStatus("Sizing the active audit...");
+        new SwingWorker<List<HttpRequestResponse>, Void>() {
+            @Override
+            protected List<HttpRequestResponse> doInBackground() {
+                return webScanner.collectActiveAuditSeeds();
+            }
+
+            @Override
+            protected void done() {
+                setScanStatus(" ");
+                List<HttpRequestResponse> seeds;
+                try {
+                    seeds = get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    crawlScanButton.setEnabled(true);
+                    return;
+                } catch (ExecutionException e) {
+                    seeds = List.of();
+                }
+                int targets = seeds.size() + 1; // + the start URL (may already be among the seeds)
+                Set<String> hosts = WebsiteScanner.distinctHosts(url, seeds);
+                String hostSummary = hosts.isEmpty()
+                        ? "the target host"
+                        : hosts.size() + " host" + (hosts.size() == 1 ? "" : "s") + ": "
+                        + (hosts.size() <= 8 ? String.join(", ", hosts)
+                        : String.join(", ", new ArrayList<>(hosts).subList(0, 8)) + ", ...");
+                String warning = "Active auditing sends REAL attack payloads.\n\n"
+                        + "It will test up to " + targets + " request" + (targets == 1 ? "" : "s") + ":\n"
+                        + "  - the start URL: " + url + "\n"
+                        + "  - plus " + seeds.size() + " in-scope item" + (seeds.size() == 1 ? "" : "s")
+                        + " from Burp's site map\n"
+                        + "across " + hostSummary
+                        + "\n\nOnly continue if you are authorized to test every one of these. Start the active scan?";
+                if (JOptionPane.showConfirmDialog(dialogParent(), warning, "Confirm active scan",
+                        JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION) {
+                    crawlScanButton.setEnabled(true);
+                    return;
+                }
+                startCrawl(url, true, seeds);
+            }
+        }.execute();
+    }
+
+    /** Kicks off the crawl (and optional audit) on the scanner's background thread. */
+    private void startCrawl(String url, boolean active, List<HttpRequestResponse> auditSeeds) {
         crawlScanButton.setEnabled(false);
         setScanStatus("Starting scan...");
-        logActivity("Crawl & scan started from " + url + (active ? " with active audit (attacks)" : "") + ".");
-        webScanner.crawlAndAudit(url, active, uiProgress(crawlScanButton));
+        logActivity("Crawl & scan started from " + url + (active
+                ? " with active audit of " + (auditSeeds.size() + 1) + " request(s) (attacks)" : "") + ".");
+        webScanner.crawlAndAudit(url, active, auditSeeds, uiProgress(crawlScanButton));
     }
 
     /** Bridges a scan's progress to the status line and re-enables its button when it finishes. */
@@ -710,7 +804,35 @@ public final class DashboardTab implements FindingListener {
                 + "<h3>Background</h3>" + f.category().background();
         advisory.setText(wrapHtml(html));
         advisory.setCaretPosition(0);
-        showMessages(evidence(r), f);
+
+        if (r.evidence != null || !r.evidenceInProject) {
+            // In memory already, or there is none: show it straight away.
+            showMessages(r.evidence, f);
+        } else {
+            // Restored row: its request and response live in the project. Read them off the EDT so selecting
+            // a row with a large message never freezes Burp (item: large projects).
+            showMessages(null, f);
+            final Row target = r;
+            new SwingWorker<HttpRequestResponse, Void>() {
+                @Override
+                protected HttpRequestResponse doInBackground() {
+                    return store.loadEvidence(target.id);
+                }
+
+                @Override
+                protected void done() {
+                    try {
+                        if (selectedRow() == target) { // still the selected row
+                            showMessages(get(), f);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } catch (ExecutionException | CancellationException e) {
+                        // leave the viewers empty; the advisory still shows the finding
+                    }
+                }
+            }.execute();
+        }
     }
 
     /**
@@ -912,10 +1034,13 @@ public final class DashboardTab implements FindingListener {
             protected Void doInBackground() {
                 int done = 0;
                 for (Row row : rows) {
+                    if (unloaded || Thread.currentThread().isInterrupted()) {
+                        break; // the extension is unloading
+                    }
                     AiTasks.Review review = null;
                     try {
                         review = AiTasks.review(cfg, row.finding, labels, row.host, row.url, evidence(row));
-                    } catch (AiException ex) {
+                    } catch (AiException | RuntimeException ex) {
                         errors++;
                     }
                     done++;
@@ -1017,15 +1142,41 @@ public final class DashboardTab implements FindingListener {
                     "AI find issues", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
-        final List<HttpRequestResponse> items =
-                webScanner.capturedTraffic(inScopeOnlyBox.isSelected(), AI_DISCOVER_LIMIT);
-        if (items.isEmpty()) {
-            aiTaskRunning.set(false);
-            JOptionPane.showMessageDialog(dialogParent(), "No captured traffic to review.", "AI find issues",
-                    JOptionPane.INFORMATION_MESSAGE);
-            return;
-        }
-        runDiscovery(items, "captured request" + (items.size() == 1 ? "" : "s"));
+        final boolean inScopeOnly = inScopeOnlyBox.isSelected();
+        setScanStatus("Reading captured traffic...");
+        // capturedTraffic reads Proxy history and the Site map, so do it off the EDT (item: large projects).
+        new SwingWorker<List<HttpRequestResponse>, Void>() {
+            @Override
+            protected List<HttpRequestResponse> doInBackground() {
+                return webScanner.capturedTraffic(inScopeOnly, AI_DISCOVER_LIMIT);
+            }
+
+            @Override
+            protected void done() {
+                List<HttpRequestResponse> items;
+                try {
+                    items = get();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    aiTaskRunning.set(false);
+                    return;
+                } catch (ExecutionException ex) {
+                    aiTaskRunning.set(false);
+                    setScanStatus(" ");
+                    JOptionPane.showMessageDialog(dialogParent(), "Could not read captured traffic: "
+                            + causeMessage(ex), "AI find issues", JOptionPane.ERROR_MESSAGE);
+                    return;
+                }
+                if (items.isEmpty()) {
+                    aiTaskRunning.set(false);
+                    setScanStatus(" ");
+                    JOptionPane.showMessageDialog(dialogParent(), "No captured traffic to review.", "AI find issues",
+                            JOptionPane.INFORMATION_MESSAGE);
+                    return;
+                }
+                runDiscovery(items, "captured request" + (items.size() == 1 ? "" : "s"));
+            }
+        }.execute();
     }
 
     /**
@@ -1072,6 +1223,9 @@ public final class DashboardTab implements FindingListener {
             protected Void doInBackground() {
                 int done = 0;
                 for (HttpRequestResponse rr : items) {
+                    if (unloaded || Thread.currentThread().isInterrupted()) {
+                        break; // the extension is unloading
+                    }
                     try {
                         for (AiTasks.Lead lead : AiTasks.discover(cfg, rr)) {
                             OwaspFinding finding = AiTasks.toFinding(lead);
@@ -1079,7 +1233,7 @@ public final class DashboardTab implements FindingListener {
                             foundIssues.add(finding.name());
                             added.incrementAndGet();
                         }
-                    } catch (AiException ex) {
+                    } catch (AiException | RuntimeException ex) {
                         errors++;
                     }
                     done++;
@@ -1169,6 +1323,9 @@ public final class DashboardTab implements FindingListener {
                             + "<b>Send AI test request to Repeater</b> to open it there.</p>"
                             + "<pre style='white-space:pre-wrap; background:#f3f3f3; padding:6px;'>"
                             + Html.escape(request) + "</pre>"
+                            + "<p style='color:#777;'>Any <code>[redacted]</code> <code>Cookie</code> or "
+                            + "<code>Authorization</code> header is restored from the original request when you "
+                            + "send it. The body can still be redacted or truncated, so check it first.</p>"
                             + "<hr><p style='color:#777;'>Generated by " + Html.escape(cfg.model())
                             + ". Review it before sending, and only test targets you are authorized to test.</p>";
                     aiOutput.setText(wrapHtml(html));
@@ -1207,7 +1364,10 @@ public final class DashboardTab implements FindingListener {
             return;
         }
         try {
-            HttpRequest request = HttpRequest.httpRequest(ev.httpService(), row.aiTestRequest);
+            // The AI only saw redacted evidence, so its request carries "[redacted]" for Cookie,
+            // Authorization and similar. Put the real values back, or the test runs unauthenticated.
+            String raw = AiTasks.restoreRedactedHeaders(row.aiTestRequest, ev);
+            HttpRequest request = HttpRequest.httpRequest(ev.httpService(), raw);
             String name = row.finding.name();
             if (name.length() > REPEATER_TAB_NAME_LIMIT - 4) {
                 name = name.substring(0, REPEATER_TAB_NAME_LIMIT - 7) + "...";
@@ -1217,6 +1377,45 @@ public final class DashboardTab implements FindingListener {
         } catch (RuntimeException e) {
             JOptionPane.showMessageDialog(dialogParent(), "Could not build the request to send: " + e.getMessage(),
                     "Send AI test request", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private static String causeMessage(ExecutionException ex) {
+        Throwable cause = ex.getCause();
+        if (cause == null) {
+            return ex.toString();
+        }
+        return cause.getMessage() == null ? cause.toString() : cause.getMessage();
+    }
+
+    /** Risk order for the Severity column: High, Medium, Low, Information, then anything else. */
+    private static int severityRank(String severityName) {
+        if (severityName == null) {
+            return 4;
+        }
+        switch (severityName) {
+            case "HIGH":
+                return 0;
+            case "MEDIUM":
+                return 1;
+            case "LOW":
+                return 2;
+            case "INFORMATION":
+                return 3;
+            default:
+                return 4;
+        }
+    }
+
+    /**
+     * Stops in-flight AI work when the extension unloads. Called from an unloading handler; cancels the
+     * single "Ask AI" worker and sets a flag the review/discovery loops check between items.
+     */
+    public void shutdown() {
+        unloaded = true;
+        SwingWorker<String, Void> worker = aiWorker;
+        if (worker != null) {
+            worker.cancel(true);
         }
     }
 

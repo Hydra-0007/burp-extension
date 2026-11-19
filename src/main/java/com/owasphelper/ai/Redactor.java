@@ -1,21 +1,56 @@
 package com.owasphelper.ai;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
-import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Strips secrets out of an HTTP message before it is sent to an AI provider, and caps its length. It
- * blanks the value of sensitive headers (cookies, authorization) and redacts common secret token
- * shapes (API keys, bearer tokens, private keys, JWTs) anywhere in the message.
+ * Strips secrets out of an HTTP message before it is sent to an AI provider, and caps its length.
+ *
+ * <p>It removes four kinds of secret:</p>
+ * <ul>
+ *   <li>the value of any header whose name looks sensitive (cookies, authorization, API keys, CSRF and
+ *       session headers);</li>
+ *   <li>the value of any sensitively-named parameter in the request line's query string (for example
+ *       {@code ?sessionid=...} or {@code ?password=...});</li>
+ *   <li>the value of any sensitively-named field in a form-encoded or JSON body (for example a
+ *       {@code password}, {@code otp} or {@code refresh_token});</li>
+ *   <li>common secret token shapes anywhere in the message (private keys, bearer tokens, API keys, JWTs).</li>
+ * </ul>
+ *
+ * <p>This matters even with a local model: the redacted text is also copied into the detail of
+ * AI-suggested findings, which can be written to an exported report. Keeping credentials out of the
+ * prompt keeps them out of those reports too.</p>
  */
 final class Redactor {
 
     static final int MAX_CHARS = 4000;
 
-    private static final Set<String> SENSITIVE_HEADERS = Set.of(
-            "cookie", "set-cookie", "authorization", "proxy-authorization",
-            "x-api-key", "api-key", "x-auth-token", "authentication");
+    private static final String REDACTED = "[redacted]";
+
+    /**
+     * Names are matched by token, not raw substring, so {@code author}, {@code resident} and
+     * {@code consideration} are not mistaken for {@code auth}, {@code sid} and {@code otp}. A name is
+     * sensitive if any of its tokens starts with a distinctive root below, or equals one of the short
+     * exact tokens. Tokens come from splitting on non-alphanumerics and camelCase (so {@code refreshToken}
+     * and {@code X-CSRF-Token} both yield a {@code token} token).
+     */
+    private static final String[] SENSITIVE_ROOT_PREFIXES = {
+            "password", "passwd", "passphrase", "secret", "token", "apikey", "credential",
+            "privatekey", "accesskey", "clientsecret", "csrf", "xsrf", "authorization",
+            "session", "sessid", "jsessionid", "phpsessid", "bearer"};
+
+    private static final String[] SENSITIVE_EXACT_TOKENS = {
+            "auth", "pwd", "sid", "otp", "totp", "mfa"};
+
+    /** Headers that must always be blanked even though their names don't contain the parts above. */
+    private static final String[] SENSITIVE_HEADER_EXACT = {
+            "cookie", "set-cookie", "authorization", "proxy-authorization", "authentication",
+            "x-csrf-token", "x-xsrf-token", "x-amz-security-token"};
+
+    private static final Pattern REQUEST_LINE = Pattern.compile("^[A-Z]+ \\S+ HTTP/\\d");
 
     private static final Pattern[] SECRETS = {
             Pattern.compile("-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----[\\s\\S]*?"
@@ -25,8 +60,6 @@ final class Redactor {
             Pattern.compile("\\bAIza[0-9A-Za-z_\\-]{35}\\b"),
             Pattern.compile("\\bxox[baprs]-[0-9A-Za-z-]{10,48}\\b"),
             Pattern.compile("\\beyJ[A-Za-z0-9_\\-]{8,}\\.eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\b")};
-
-    private static final String REDACTED = "[redacted]";
 
     private Redactor() {
     }
@@ -39,26 +72,27 @@ final class Redactor {
         if (message.isEmpty()) {
             return "";
         }
-        return truncate(redactSecrets(redactHeaders(message)));
+        return truncate(redactSecrets(redactBody(redactHeadersAndRequestLine(message))));
     }
 
-    private static String redactHeaders(String message) {
+    /** Blanks sensitive header values and sensitive query params in the request line. */
+    private static String redactHeadersAndRequestLine(String message) {
         String[] lines = message.split("\n", -1);
         boolean inHeaders = true;
         StringBuilder out = new StringBuilder(message.length());
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
+            boolean cr = line.endsWith("\r");
+            String bare = cr ? line.substring(0, line.length() - 1) : line;
             if (inHeaders) {
-                String bare = line.endsWith("\r") ? line.substring(0, line.length() - 1) : line;
                 if (bare.isEmpty()) {
                     inHeaders = false;
+                } else if (i == 0 && REQUEST_LINE.matcher(bare).find()) {
+                    line = redactRequestLineQuery(bare) + (cr ? "\r" : "");
                 } else {
                     int colon = bare.indexOf(':');
-                    if (colon > 0) {
-                        String name = bare.substring(0, colon).trim().toLowerCase(Locale.ROOT);
-                        if (SENSITIVE_HEADERS.contains(name)) {
-                            line = bare.substring(0, colon) + ": " + REDACTED + (line.endsWith("\r") ? "\r" : "");
-                        }
+                    if (colon > 0 && isSensitiveName(bare.substring(0, colon).trim())) {
+                        line = bare.substring(0, colon) + ": " + REDACTED + (cr ? "\r" : "");
                     }
                 }
             }
@@ -68,6 +102,136 @@ final class Redactor {
             }
         }
         return out.toString();
+    }
+
+    /** Redacts sensitive parameter values in the "?a=b&c=d" part of a request line. */
+    private static String redactRequestLineQuery(String requestLine) {
+        int q = requestLine.indexOf('?');
+        if (q < 0) {
+            return requestLine;
+        }
+        int sp = requestLine.indexOf(' ', q);
+        String query = sp < 0 ? requestLine.substring(q + 1) : requestLine.substring(q + 1, sp);
+        String rest = sp < 0 ? "" : requestLine.substring(sp);
+        return requestLine.substring(0, q + 1) + redactQueryPairs(query) + rest;
+    }
+
+    /** Redacts the body: form-encoded pairs and JSON fields with sensitive names. */
+    private static String redactBody(String message) {
+        int blank = indexOfBlankLine(message);
+        if (blank < 0) {
+            return message;
+        }
+        String head = message.substring(0, blank);
+        String body = message.substring(blank);
+        if (body.isBlank()) {
+            return message;
+        }
+        // Redact JSON fields first, then form pairs. Running both is safe: JSON keys are "name":value (no
+        // '='), and a form name=value segment is not "name":value, so neither pass corrupts the other. This
+        // also covers mixed bodies such as profile={...}&password=... that a braces check would have skipped.
+        String redacted = redactJsonFields(body);
+        if (redacted.indexOf('=') >= 0) {
+            redacted = redactFormBody(redacted);
+        }
+        return head + redacted;
+    }
+
+    private static String redactFormBody(String body) {
+        // Keep leading newlines that separate headers from the body.
+        int start = 0;
+        while (start < body.length() && (body.charAt(start) == '\n' || body.charAt(start) == '\r')) {
+            start++;
+        }
+        return body.substring(0, start) + redactQueryPairs(body.substring(start));
+    }
+
+    private static String redactQueryPairs(String pairs) {
+        String[] parts = pairs.split("&", -1);
+        StringBuilder sb = new StringBuilder(pairs.length());
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) {
+                sb.append('&');
+            }
+            String part = parts[i];
+            int eq = part.indexOf('=');
+            if (eq > 0 && isSensitiveName(part.substring(0, eq))) {
+                sb.append(part, 0, eq + 1).append(REDACTED);
+            } else {
+                sb.append(part);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Redacts {@code "name": "value"} and {@code "name": 123456} where the name is sensitive. */
+    private static String redactJsonFields(String body) {
+        Matcher m = Pattern.compile("\"([A-Za-z0-9_\\-]+)\"\\s*:\\s*(\"(?:\\\\.|[^\"\\\\])*\"|-?\\d+(?:\\.\\d+)?)")
+                .matcher(body);
+        StringBuilder sb = new StringBuilder(body.length());
+        while (m.find()) {
+            if (isSensitiveName(m.group(1))) {
+                m.appendReplacement(sb, Matcher.quoteReplacement("\"" + m.group(1) + "\": \"" + REDACTED + "\""));
+            } else {
+                m.appendReplacement(sb, Matcher.quoteReplacement(m.group()));
+            }
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static boolean isSensitiveName(String rawName) {
+        String name = rawName.trim().toLowerCase(Locale.ROOT);
+        if (name.isEmpty()) {
+            return false;
+        }
+        for (String exact : SENSITIVE_HEADER_EXACT) {
+            if (name.equals(exact)) {
+                return true;
+            }
+        }
+        for (String token : tokenize(rawName)) {
+            for (String prefix : SENSITIVE_ROOT_PREFIXES) {
+                if (token.startsWith(prefix)) {
+                    return true;
+                }
+            }
+            for (String exact : SENSITIVE_EXACT_TOKENS) {
+                if (token.equals(exact)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Splits a name into lower-case tokens on non-alphanumerics and camelCase boundaries. */
+    private static List<String> tokenize(String rawName) {
+        StringBuilder spaced = new StringBuilder(rawName.length() + 8);
+        for (int i = 0; i < rawName.length(); i++) {
+            char c = rawName.charAt(i);
+            if (i > 0 && Character.isUpperCase(c)
+                    && (Character.isLowerCase(rawName.charAt(i - 1)) || Character.isDigit(rawName.charAt(i - 1)))) {
+                spaced.append(' ');
+            }
+            spaced.append(c);
+        }
+        List<String> tokens = new ArrayList<>();
+        for (String t : spaced.toString().toLowerCase(Locale.ROOT).split("[^a-z0-9]+")) {
+            if (!t.isEmpty()) {
+                tokens.add(t);
+            }
+        }
+        return tokens;
+    }
+
+    private static int indexOfBlankLine(String message) {
+        int crlf = message.indexOf("\r\n\r\n");
+        int lf = message.indexOf("\n\n");
+        if (crlf >= 0 && (lf < 0 || crlf <= lf)) {
+            return crlf;
+        }
+        return lf;
     }
 
     private static String redactSecrets(String message) {

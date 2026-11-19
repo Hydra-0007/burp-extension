@@ -46,6 +46,8 @@ public class OwaspTop10Extension implements BurpExtension {
         api.extension().registerUnloadingHandler(store::close);
 
         DashboardTab dashboard = new DashboardTab(api, edition, aiSettings, store);
+        // Stop any in-flight AI work when the extension unloads.
+        api.extension().registerUnloadingHandler(dashboard::shutdown);
         // Before the checks are registered, so the saved findings are listed before new ones arrive.
         int restored = dashboard.restoreSavedFindings();
         api.userInterface().registerSuiteTab("OWASP Top 10", dashboard.getUiComponent());
