@@ -7,6 +7,7 @@ import burp.api.montoya.logging.Logging;
 import burp.api.montoya.proxy.ProxyHttpRequestResponse;
 import burp.api.montoya.scanner.AuditConfiguration;
 import burp.api.montoya.scanner.BuiltInAuditConfiguration;
+import burp.api.montoya.scanner.Crawl;
 import burp.api.montoya.scanner.CrawlConfiguration;
 import burp.api.montoya.scanner.Scanner;
 import burp.api.montoya.scanner.audit.Audit;
@@ -14,9 +15,11 @@ import burp.api.montoya.scanner.audit.Audit;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -41,6 +44,18 @@ public final class WebsiteScanner {
 
     /** How far an audit will seed itself from the current site map, to avoid flooding a huge project. */
     private static final int MAX_AUDIT_SEED_ITEMS = 500;
+
+    /** Crawl-settling heuristic: poll the crawl's request count and run the passive checks once it stops. */
+    private static final long CRAWL_POLL_MS = 2000;
+    private static final int CRAWL_STABLE_POLLS = 4;
+    /** If the crawl still reports zero requests after this many polls, give up waiting (bad/unreachable seed). */
+    private static final int CRAWL_NO_ACTIVITY_POLLS = 8;
+    private static final long MAX_CRAWL_WAIT_MS = 10 * 60 * 1000L;
+
+    /** File extensions whose requests are skipped when picking traffic for AI review (static assets). */
+    private static final Set<String> STATIC_ASSET_EXTENSIONS = Set.of(
+            "css", "js", "mjs", "map", "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "bmp", "avif",
+            "woff", "woff2", "ttf", "otf", "eot", "mp4", "webm", "ogg", "mp3", "wav", "pdf");
 
     /** Receives progress text; {@link #done} is called exactly once at the end. */
     public interface Progress {
@@ -99,6 +114,11 @@ public final class WebsiteScanner {
                     int done = 0;
                     int step = Math.max(1, total / 100);
                     for (HttpRequestResponse rr : items) {
+                        if (Thread.currentThread().isInterrupted()) {
+                            progress.done("Scan stopped after " + done + " of " + total
+                                    + " (the extension is unloading).");
+                            return;
+                        }
                         try {
                             passiveCheck.analyse(rr);
                         } catch (RuntimeException | StackOverflowError e) {
@@ -126,17 +146,64 @@ public final class WebsiteScanner {
 
     /**
      * The captured traffic (Proxy history + Site map), de-duplicated, for callers that want to work through
-     * it themselves, for example the AI assistant. Reads the project on the calling thread.
+     * it themselves, for example the AI assistant. Reads the project on the calling thread, so call it off
+     * the Swing thread.
+     *
+     * <p>Static assets (images, fonts, CSS, and similar) are dropped, because they rarely carry the kind of
+     * logic or access-control issue the AI review looks for. When {@code limit} applies, the items seen
+     * most recently are kept (the tail of Proxy history, then the site map), so a review sees recent
+     * activity rather than the first pages ever captured.</p>
      *
      * @param inScopeOnly limit to URLs in Burp's target scope
-     * @param limit       at most this many items (oldest kept first), or all of them if {@code <= 0}
+     * @param limit       at most this many items (most recent kept), or all of them if {@code <= 0}
      */
     public List<HttpRequestResponse> capturedTraffic(boolean inScopeOnly, int limit) {
         List<HttpRequestResponse> all = collectCaptured(inScopeOnly);
-        if (limit > 0 && all.size() > limit) {
-            return new ArrayList<>(all.subList(0, limit));
+        List<HttpRequestResponse> interesting = new ArrayList<>(all.size());
+        for (HttpRequestResponse rr : all) {
+            if (!isStaticAsset(rr)) {
+                interesting.add(rr);
+            }
         }
-        return all;
+        // If everything was a static asset, fall back to the full list rather than returning nothing.
+        List<HttpRequestResponse> pool = interesting.isEmpty() ? all : interesting;
+        if (limit > 0 && pool.size() > limit) {
+            return new ArrayList<>(pool.subList(pool.size() - limit, pool.size()));
+        }
+        return pool;
+    }
+
+    /** True for requests whose URL names a static asset (by file extension), skipped for AI review. */
+    private static boolean isStaticAsset(HttpRequestResponse rr) {
+        try {
+            if (rr == null || rr.request() == null) {
+                return false;
+            }
+            String ext = extensionOf(rr.request().url());
+            return ext != null && STATIC_ASSET_EXTENSIONS.contains(ext);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** The lower-case file extension of a URL's path, or null if there is none. */
+    private static String extensionOf(String url) {
+        if (url == null) {
+            return null;
+        }
+        int end = url.length();
+        for (char c : new char[]{'?', '#'}) {
+            int i = url.indexOf(c);
+            if (i >= 0 && i < end) {
+                end = i;
+            }
+        }
+        int lastSlash = url.lastIndexOf('/', end - 1);
+        int dot = url.lastIndexOf('.', end - 1);
+        if (dot <= lastSlash || dot < 0 || dot + 1 >= end) {
+            return null;
+        }
+        return url.substring(dot + 1, end).toLowerCase(Locale.ROOT);
     }
 
     /** Proxy history + Site map, de-duplicated by method and URL, newest copy of each kept, with a response. */
@@ -176,7 +243,8 @@ public final class WebsiteScanner {
         if (url.isEmpty() || (inScopeOnly && !inScope(url))) {
             return;
         }
-        unique.putIfAbsent(safeMethod(request) + " " + url, rr);
+        // put, not putIfAbsent: keep the newest copy of each method + URL (Proxy history is oldest-first).
+        unique.put(safeMethod(request) + " " + url, rr);
     }
 
     private HttpRequestResponse rrOf(HttpRequest request, burp.api.montoya.http.message.responses.HttpResponse resp) {
@@ -198,38 +266,99 @@ public final class WebsiteScanner {
      * <p>Burp Professional only; the dashboard enables the button for it. Any failure (for example no
      * scanner in Burp Community) is reported through {@code progress}.</p>
      */
-    public void crawlAndAudit(String seedUrl, boolean activeAudit, Progress progress) {
+    public void crawlAndAudit(String seedUrl, boolean activeAudit, List<HttpRequestResponse> auditSeeds,
+                              Progress progress) {
         final String seed = seedUrl == null ? "" : seedUrl.trim();
         if (seed.isEmpty()) {
             progress.done("Enter a start URL first.");
+            return;
+        }
+        final List<HttpRequestResponse> seeds = auditSeeds == null ? List.of() : auditSeeds;
+        if (!busy.compareAndSet(false, true)) {
+            progress.done("A scan is already running. Wait for it to finish.");
             return;
         }
         try {
             worker.execute(() -> {
                 try {
                     Scanner scanner = api.scanner();
-                    scanner.startCrawl(CrawlConfiguration.crawlConfiguration(seed));
-                    StringBuilder msg = new StringBuilder("Crawl started from ").append(seed).append(".");
+                    Crawl crawl = scanner.startCrawl(CrawlConfiguration.crawlConfiguration(seed));
                     if (activeAudit) {
-                        int queued = startActiveAudit(scanner, seed);
-                        msg.append(" Active audit started (").append(queued).append(" request")
-                                .append(queued == 1 ? "" : "s").append(" queued); attack payloads are being sent.");
+                        int queued = startActiveAudit(scanner, seed, seeds);
+                        progress.update("Crawl started from " + seed + "; active audit queued " + queued
+                                + " request" + (queued == 1 ? "" : "s") + " (attack payloads are being sent).");
+                    } else {
+                        progress.update("Crawl started from " + seed + ".");
                     }
-                    msg.append(" Progress is on Burp's Dashboard; findings appear here and in the Issues list.");
-                    progress.done(msg.toString());
+                    // The Montoya crawl is crawl-only (it runs no checks), so once it settles we run this
+                    // extension's passive checks over everything Burp now has. See runPassiveAfterCrawl.
+                    runPassiveAfterCrawl(crawl, activeAudit, progress);
                 } catch (RuntimeException | LinkageError e) {
                     log("Could not start the crawl/audit: " + e);
                     progress.done("Could not start the scan. Burp's scanner is available in Burp Professional only. ("
                             + e + ")");
+                } finally {
+                    busy.set(false);
                 }
             });
         } catch (RejectedExecutionException e) {
+            busy.set(false); // the extension is unloading
             progress.done("The extension is unloading.");
         }
     }
 
-    /** Starts an active audit, seeded with the start URL and the in-scope site map. Returns how many were queued. */
-    private int startActiveAudit(Scanner scanner, String seed) {
+    /**
+     * The in-scope Site map items that an active audit would attack, capped at {@link #MAX_AUDIT_SEED_ITEMS}.
+     * The dashboard calls this (off the Swing thread) so its confirmation dialog can state how many requests
+     * the audit will send payloads to, instead of naming only the start URL. The start URL is attacked
+     * separately (see {@link #startActiveAudit}); these are the additional in-scope site-map items.
+     */
+    public List<HttpRequestResponse> collectActiveAuditSeeds() {
+        List<HttpRequestResponse> seeds = new ArrayList<>();
+        try {
+            for (HttpRequestResponse rr : api.siteMap().requestResponses()) {
+                if (seeds.size() >= MAX_AUDIT_SEED_ITEMS) {
+                    break;
+                }
+                if (rr == null || rr.request() == null) {
+                    continue;
+                }
+                if (inScope(safeUrl(rr.request()))) {
+                    seeds.add(rr);
+                }
+            }
+        } catch (RuntimeException | LinkageError e) {
+            log("Could not read the Site map to size the audit: " + e);
+        }
+        return seeds;
+    }
+
+    /** The distinct hosts among audit seeds plus the start URL, for an accurate confirmation prompt. */
+    public static Set<String> distinctHosts(String seedUrl, List<HttpRequestResponse> seeds) {
+        Set<String> hosts = new LinkedHashSet<>();
+        String seedHost = hostOfUrl(seedUrl);
+        if (!seedHost.isEmpty()) {
+            hosts.add(seedHost);
+        }
+        if (seeds != null) {
+            for (HttpRequestResponse rr : seeds) {
+                try {
+                    if (rr != null && rr.request() != null) {
+                        String h = hostOfUrl(rr.request().url());
+                        if (!h.isEmpty()) {
+                            hosts.add(h);
+                        }
+                    }
+                } catch (RuntimeException ignored) {
+                    // skip an unparseable seed
+                }
+            }
+        }
+        return hosts;
+    }
+
+    /** Starts an active audit, seeded with the start URL and the pre-collected in-scope items. */
+    private int startActiveAudit(Scanner scanner, String seed, List<HttpRequestResponse> seeds) {
         Audit audit = scanner.startAudit(
                 AuditConfiguration.auditConfiguration(BuiltInAuditConfiguration.LEGACY_ACTIVE_AUDIT_CHECKS));
         int queued = 0;
@@ -239,23 +368,98 @@ public final class WebsiteScanner {
         } catch (RuntimeException e) {
             log("Could not queue the start URL for audit: " + e);
         }
-        try {
-            for (HttpRequestResponse rr : api.siteMap().requestResponses()) {
-                if (queued >= MAX_AUDIT_SEED_ITEMS) {
-                    break;
-                }
-                if (rr == null || rr.request() == null) {
-                    continue;
-                }
-                if (inScope(safeUrl(rr.request()))) {
+        for (HttpRequestResponse rr : seeds) {
+            if (queued >= MAX_AUDIT_SEED_ITEMS) {
+                break;
+            }
+            try {
+                if (rr != null && rr.request() != null) {
                     audit.addRequestResponse(rr);
                     queued++;
                 }
+            } catch (RuntimeException e) {
+                log("Could not queue a Site map item for audit: " + e);
             }
-        } catch (RuntimeException | LinkageError e) {
-            log("Could not seed the audit from the Site map: " + e);
         }
         return queued;
+    }
+
+    /**
+     * Waits for the crawl to settle, then runs this extension's passive checks over Burp's captured traffic
+     * (Proxy history + Site map), so findings from the crawled pages reach the dashboard and Issues list.
+     *
+     * <p>The Montoya API gives no crawl-completion callback, so completion is inferred: the crawl's request
+     * count is polled until it stops rising (or an overall timeout). This is a best-effort heuristic; it only
+     * reads traffic and never sends anything. Verify the exact behaviour in Burp.</p>
+     */
+    private void runPassiveAfterCrawl(Crawl crawl, boolean alsoAuditing, Progress progress) {
+        long start = System.nanoTime();
+        int last = -1;
+        int stable = 0;
+        int zeroPolls = 0;
+        while (!Thread.currentThread().isInterrupted()
+                && (System.nanoTime() - start) < MAX_CRAWL_WAIT_MS * 1_000_000L) {
+            try {
+                Thread.sleep(CRAWL_POLL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            int count;
+            try {
+                count = crawl.requestCount();
+            } catch (RuntimeException | LinkageError e) {
+                break; // this Burp doesn't report crawl progress; proceed to the passive pass
+            }
+            if (count <= 0) {
+                // The crawl never made a request (unreachable or mistyped seed): don't wait the full timeout.
+                if (++zeroPolls >= CRAWL_NO_ACTIVITY_POLLS) {
+                    break;
+                }
+                continue;
+            }
+            zeroPolls = 0;
+            progress.update("Crawling: " + count + " request" + (count == 1 ? "" : "s")
+                    + " so far; checks will run when the crawl settles...");
+            if (count == last) {
+                if (++stable >= CRAWL_STABLE_POLLS) {
+                    break;
+                }
+            } else {
+                stable = 0;
+                last = count;
+            }
+        }
+
+        if (Thread.currentThread().isInterrupted()) {
+            progress.done("Crawl scan stopped (the extension is unloading). Burp keeps running the crawl"
+                    + (alsoAuditing ? " and audit." : "."));
+            return;
+        }
+
+        List<HttpRequestResponse> items = collectCaptured(false);
+        int total = items.size();
+        int done = 0;
+        int step = Math.max(1, total / 100);
+        for (HttpRequestResponse rr : items) {
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
+            try {
+                passiveCheck.analyse(rr);
+            } catch (RuntimeException | StackOverflowError e) {
+                log("A crawled request could not be checked: " + e);
+            }
+            done++;
+            if (done % step == 0 || done == total) {
+                progress.update("Checking crawled pages: " + done + " of " + total + "...");
+            }
+        }
+        progress.done("Crawl finished. Ran the passive checks over " + total + " captured request"
+                + (total == 1 ? "" : "s") + (alsoAuditing
+                ? ". Burp's active audit continues; its findings arrive in the Issues list."
+                : ". New findings are in the list.")
+                + " Watch Burp's Dashboard for crawl progress.");
     }
 
     /** A sensible default start URL for the crawl dialog: the origin of the first captured request, or "". */
@@ -318,6 +522,19 @@ public final class WebsiteScanner {
         try {
             String method = request.method();
             return method == null ? "" : method;
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    /** The host of a URL, or "" if it can't be parsed. */
+    private static String hostOfUrl(String url) {
+        if (url == null || url.isEmpty()) {
+            return "";
+        }
+        try {
+            String host = URI.create(url).getHost();
+            return host == null ? "" : host;
         } catch (RuntimeException e) {
             return "";
         }

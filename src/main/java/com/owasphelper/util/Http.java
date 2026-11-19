@@ -5,7 +5,6 @@ import burp.api.montoya.http.message.HttpHeader;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /** Header lookup and response/request marker helpers. */
 public final class Http {
@@ -64,23 +63,23 @@ public final class Http {
 
     /**
      * Case-insensitive markers for every occurrence of needle within haystack, capped at max.
-     * ASCII-safe: lower-casing preserves character offsets, so marker positions remain valid.
+     * Scans in place with {@link String#regionMatches(boolean, int, String, int, int)} rather than
+     * lower-casing the whole response, which this is called many times per response.
      */
     public static List<Marker> markersForIgnoreCase(String haystack, String needle, int max) {
         List<Marker> markers = new ArrayList<>();
         if (haystack == null || needle == null || needle.isEmpty()) {
             return markers;
         }
-        String h = haystack.toLowerCase(Locale.ROOT);
-        String n = needle.toLowerCase(Locale.ROOT);
-        int from = 0;
-        while (markers.size() < max) {
-            int idx = h.indexOf(n, from);
-            if (idx < 0) {
-                break;
+        int len = needle.length();
+        int last = haystack.length() - len;
+        for (int i = 0; i <= last && markers.size() < max; ) {
+            if (haystack.regionMatches(true, i, needle, 0, len)) {
+                markers.add(Marker.marker(i, i + len));
+                i += len;
+            } else {
+                i++;
             }
-            markers.add(Marker.marker(idx, idx + needle.length()));
-            from = idx + needle.length();
         }
         return markers;
     }

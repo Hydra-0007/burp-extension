@@ -227,7 +227,11 @@ public final class Json {
                             if (i + 4 > s.length()) {
                                 throw new JsonException("truncated \\u escape at position " + i);
                             }
-                            b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
+                            try {
+                                b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
+                            } catch (NumberFormatException nfe) {
+                                throw new JsonException("invalid \\u escape at position " + i);
+                            }
                             i += 4;
                             break;
                         default:
