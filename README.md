@@ -294,9 +294,10 @@ carriage return get a leading `'` so spreadsheets don't run them as formulas.
 
 ## AI assistant (optional)
 
-The assistant does four things, all from the **AI ▾** menu or a finding's right-click menu. It is **off by
+The assistant does several things, all from the **AI ▾** menu or a finding's right-click menu. It is **off by
 default** and uses **your own** AI, not Burp's built-in AI, so it works in both Burp Professional and Community
-and on any Burp version, and needs no Burp AI credits.
+and on any Burp version, and needs no Burp AI credits. Every feature only **reads** traffic and sends nothing
+to the target, **except "Analyze & test a request"**, which actively sends requests (see the warning there).
 
 - **Explain a finding** — tell you whether it's likely real, how to confirm it by hand, and the fix.
 - **Review listed findings** — triage the whole list, marking each as likely real, likely a false positive, or
@@ -306,7 +307,11 @@ and on any Burp version, and needs no Burp AI credits.
   `[AI]`.
 - **Build a test request** — write a request that would confirm a finding, ready to send to Repeater.
 - **Analyze a specific request** — right-click any request in Burp (Proxy history, Repeater, Site map, ...)
-  and send it to the AI to check that one request, even if nothing flagged it.
+  and send it to the AI to check that one request, even if nothing flagged it. Reads only; sends nothing.
+- **Analyze & test a request (sends traffic)** — the active version of the above: the AI builds test requests,
+  the extension **sends them to the target** (in-scope only, after a confirmation), and the AI judges the
+  responses, adding anything it finds as `[AI test]` leads. This is the only AI feature that attacks the
+  target, so use it only where you are authorized.
 
 Out of the box it is set up for a **local model served by [Ollama](https://ollama.com)** on your own
 machine (`http://localhost:11434/v1`, suggested model `qwen2.5-coder:7b`), so no API key is needed and **no
@@ -380,10 +385,20 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
   and adds anything it spots to the list as `[AI]` leads, with a summary in the **AI analysis** tab. From a
   lead you can then **AI: build a test request** to try it in Repeater. It does not send anything to the
   target; it only reads the request you picked.
+- **Analyze & test a request (sends traffic):** right-click a request and choose **Extensions → OWASP Top 10
+  Helper → Analyze & test ... with AI (sends traffic)**. A dialog shows how many in-scope requests will be
+  tested, lets you set **how many requests may be sent this run** (default 3, editable each time), and whether
+  **destructive methods** (`DELETE`, `PUT`, `PATCH`, ...) are allowed (off by default). On confirm, the AI
+  builds probe requests, the extension **sends them to the target**, and the AI judges each response, adding
+  `[AI test]` leads with the sent request and response as evidence (the proof highlighted). Only **in-scope**
+  requests are tested, sent requests go through Burp and show in your Proxy/Logger history, and a **Cancel AI
+  task** button stops the run. This actively attacks the target — use it only where you are authorized.
 
 ### Privacy and safety
 
-- It runs **only when you click**. Nothing is sent while you browse.
+- It runs **only when you click**. Nothing is sent while you browse. All AI features only **read** traffic
+  except **Analyze & test a request**, which sends requests to the target (in-scope only, after a
+  confirmation, capped per run, with destructive methods blocked by default).
 - Each request contains just one finding (or one captured request, for "Find issues in captured traffic") with
   its request and response, with **sensitive headers blanked** (`Cookie`, `Set-Cookie`, `Authorization`, CSRF
   and session headers), **sensitively-named parameters blanked** in the URL query string and in form and JSON
@@ -394,8 +409,9 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
 - When you send an AI-built test request to Repeater, the redacted `Cookie` and `Authorization` header values
   are restored from the original request, so the test runs authenticated. The body can still be redacted or
   truncated, so review it before sending.
-- The request goes **straight to the provider you configured, not through Burp's proxy**, so it doesn't show
-  up in your target's history.
+- The call to the AI goes **straight to the provider you configured, not through Burp's proxy**, so it doesn't
+  show up in your target's history. (The test requests that **Analyze & test** sends are the exception: those
+  go through Burp to the target on purpose, so you can see them in Proxy/Logger history.)
 - The AI's answer is shown as plain text (HTML-escaped) and can be wrong — treat it as a lead, and confirm
   findings yourself.
 - Using a cloud provider sends finding data to that third party and spends your own account's credits. For

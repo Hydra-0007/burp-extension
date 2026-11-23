@@ -1,5 +1,9 @@
 package com.owasphelper.ai;
 
+import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
+import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
+import com.owasphelper.model.OwaspCategory;
+import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.util.Json;
 import com.sun.net.httpserver.HttpServer;
 
@@ -33,6 +37,7 @@ public final class AiTests {
         requestBodyTests();
         settingsTests();
         requestShapeTests();
+        testFindingTests();
         httpTests();
 
         System.out.println();
@@ -229,6 +234,27 @@ public final class AiTests {
                 AiTasks.ensureRequestWellFormed(fenced).endsWith("\r\n\r\n"));
     }
 
+    // ---- analyze & test: turning an AI verdict into a finding ----
+
+    private static void testFindingTests() {
+        System.out.println("AiTasks.toTestFinding");
+        AiTasks.TestFinding confirmed = new AiTasks.TestFinding("SQL injection", OwaspCategory.INJECTION,
+                AuditIssueSeverity.HIGH, true, "the response leaked a SQL error", "use parameterised queries", "");
+        OwaspFinding f = AiTasks.toTestFinding(confirmed, null);
+        check("tagged [AI test]", "[AI test] SQL injection".equals(f.name()));
+        check("confirmed -> FIRM confidence", f.confidence() == AuditIssueConfidence.FIRM);
+        check("severity carried through", f.severity() == AuditIssueSeverity.HIGH);
+        check("finding is endpoint-specific", f.endpointSpecific());
+        check("detail mentions confirmed", f.detail().toLowerCase().contains("confirmed"));
+
+        AiTasks.TestFinding possible = new AiTasks.TestFinding("Maybe IDOR",
+                OwaspCategory.BROKEN_ACCESS_CONTROL, AuditIssueSeverity.MEDIUM, false, "", "", "");
+        OwaspFinding f2 = AiTasks.toTestFinding(possible, null);
+        check("possible -> TENTATIVE confidence", f2.confidence() == AuditIssueConfidence.TENTATIVE);
+        check("empty remediation filled with guidance", !f2.remediation().isBlank());
+        check("no evidence -> no markers", f2.responseMarkers().isEmpty());
+    }
+
     // ---- HTTP client ----
 
     private static void httpTests() throws Exception {
@@ -299,6 +325,26 @@ public final class AiTests {
                 threw = true;
             }
             check("blank base URL rejected", threw);
+
+            // 9. proposeTests parses the AI's JSON array of probes and makes each request well-formed.
+            String probeArray = "[{\"purpose\":\"xss probe\",\"request\":\"GET /?q=x HTTP/1.1\\nHost: ex.com\"},"
+                    + "{\"purpose\":\"sqli\",\"request\":\"GET /?id=1' HTTP/1.1\\nHost: ex.com\"}]";
+            responseStatus = 200;
+            responseBody = "{\"choices\":[{\"message\":{\"content\":" + Json.quote(probeArray) + "}}]}";
+            List<AiTasks.Probe> probes = AiTasks.proposeTests(snapshot(base, "k"), null, 5);
+            check("proposeTests parses probes", probes.size() == 2);
+            check("probe purpose parsed", "xss probe".equals(probes.get(0).purpose()));
+            check("probe request made well-formed", probes.get(0).rawRequest().endsWith("\r\n\r\n"));
+            check("proposeTests honours the cap", AiTasks.proposeTests(snapshot(base, "k"), null, 1).size() == 1);
+
+            // 10. evaluateTest: a "no" verdict reports nothing; "confirmed" yields a finding.
+            responseBody = "{\"choices\":[{\"message\":{\"content\":" + Json.quote("{\"verdict\":\"no\"}") + "}}]}";
+            check("evaluateTest 'no' -> null", AiTasks.evaluateTest(snapshot(base, "k"), "p", null) == null);
+            String verdict = "{\"verdict\":\"confirmed\",\"issue\":\"SQLi\",\"category\":\"injection\","
+                    + "\"severity\":\"high\",\"detail\":\"d\",\"remediation\":\"r\",\"evidence\":\"\"}";
+            responseBody = "{\"choices\":[{\"message\":{\"content\":" + Json.quote(verdict) + "}}]}";
+            AiTasks.TestFinding tf = AiTasks.evaluateTest(snapshot(base, "k"), "p", null);
+            check("evaluateTest confirmed parsed", tf != null && tf.confirmed() && "SQLi".equals(tf.issue()));
         } finally {
             server.stop(0);
         }
