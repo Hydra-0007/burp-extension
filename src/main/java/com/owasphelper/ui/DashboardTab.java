@@ -8,6 +8,7 @@ import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.http.message.responses.HttpResponse;
 import burp.api.montoya.scope.Scope;
+import burp.api.montoya.ui.editor.Editor;
 import burp.api.montoya.ui.editor.EditorOptions;
 import burp.api.montoya.ui.editor.HttpRequestEditor;
 import burp.api.montoya.ui.editor.HttpResponseEditor;
@@ -138,6 +139,8 @@ public final class DashboardTab implements FindingListener {
     private final HttpResponseEditor responseViewer;
     private final HttpRequest emptyRequest;
     private final HttpResponse emptyResponse;
+    /** Cleared the first time {@code Editor.setCaretPosition} is missing (Burp before ~2025), to stop retrying. */
+    private static volatile boolean caretRevealSupported = true;
     private final JLabel summary;
     private final JMenuItem sendToRepeater = new JMenuItem("Send to Repeater");
     private final JMenuItem copyUrl = new JMenuItem("Copy URL");
@@ -892,7 +895,12 @@ public final class DashboardTab implements FindingListener {
         return row.evidence != null || row.evidenceInProject;
     }
 
-    /** Shows the evidence in the Request and Response tabs, highlighting what the finding points at. */
+    /**
+     * Shows the evidence in the Request and Response tabs with the exact spot the finding points at
+     * highlighted in the search bar, and scrolls the viewer to that spot so it is visible even far down a
+     * long message. Findings about something missing (for example an absent header) carry no marker, so
+     * there is nothing to point at.
+     */
     private void showMessages(HttpRequestResponse evidence, OwaspFinding f) {
         HttpRequest request = evidence == null ? null : evidence.request();
         HttpResponse response = evidence == null ? null : evidence.response();
@@ -902,6 +910,36 @@ public final class DashboardTab implements FindingListener {
                 request == null ? "" : markedText(request.toByteArray(), f.requestMarkers()));
         responseViewer.setSearchExpression(
                 response == null ? "" : markedText(response.toByteArray(), f.responseMarkers()));
+        // Scroll each viewer to the first marked byte so the highlighted spot is on screen, not just
+        // highlighted somewhere out of view.
+        if (request != null) {
+            revealFirstMarker(requestViewer, f.requestMarkers());
+        }
+        if (response != null) {
+            revealFirstMarker(responseViewer, f.responseMarkers());
+        }
+    }
+
+    /**
+     * Moves the editor's caret to the start of the first marker, which scrolls that spot into view. Best
+     * effort: {@code Editor.setCaretPosition} arrived around Burp 2025, so on an older Burp the call is
+     * absent; the search-bar highlight still works and we stop trying.
+     */
+    private void revealFirstMarker(Editor editor, List<Marker> markers) {
+        if (!caretRevealSupported || markers == null || markers.isEmpty()) {
+            return;
+        }
+        Range range = markers.get(0).range();
+        int start = range == null ? -1 : range.startIndexInclusive();
+        if (start < 0) {
+            return;
+        }
+        try {
+            editor.setCaretPosition(start);
+        } catch (RuntimeException | LinkageError e) {
+            // Older Burp has no Editor.setCaretPosition; keep the search-bar highlight and don't retry.
+            caretRevealSupported = false;
+        }
     }
 
     /** The text the first marker covers, so the viewer can highlight it; "" if there is no marker. */

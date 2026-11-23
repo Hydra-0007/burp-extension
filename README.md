@@ -170,8 +170,10 @@ Select a row to see it in the tabs below the list:
 - **Advisory**: the issue detail, remediation and background.
 - **Request** and **Response**: the messages behind the finding, in Burp's own read-only viewers, with the text
   the finding points at highlighted (for example the `Access-Control-Allow-Origin` header or the SQL error
-  message). Findings about something missing, such as a header, have nothing to highlight. The messages are
-  kept on disk, in Burp's temporary files or the project file, rather than in memory.
+  message) and the viewer scrolled to it, so the exact spot is on screen even far down a long message (the
+  scroll-to needs Burp 2025 or later; on older Burp the highlight still shows). Findings about something
+  missing, such as a header, have nothing to highlight. The messages are kept on disk, in Burp's temporary
+  files or the project file, rather than in memory.
 - **AI analysis**: the reply from the optional AI assistant, once you ask it about the finding (see
   [AI assistant](#ai-assistant-optional)).
 - **Activity log**: a timestamped record of the background work the dashboard starts, so you can see what the
