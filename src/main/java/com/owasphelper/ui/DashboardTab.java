@@ -43,6 +43,7 @@ import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
 import javax.swing.JScrollPane;
+import javax.swing.JSpinner;
 import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
@@ -50,6 +51,7 @@ import javax.swing.JTextField;
 import javax.swing.JToggleButton;
 import javax.swing.ListSelectionModel;
 import javax.swing.RowFilter;
+import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
 import javax.swing.event.PopupMenuEvent;
@@ -76,7 +78,9 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -1309,6 +1313,213 @@ public final class DashboardTab implements FindingListener {
                 ? new ArrayList<>(requests.subList(0, AI_DISCOVER_LIMIT))
                 : new ArrayList<>(requests);
         runDiscovery(items, "selected request" + (items.size() == 1 ? "" : "s"));
+    }
+
+    /**
+     * Analyzes the picked request(s) AND actively tests them: the AI proposes test requests, the extension
+     * SENDS them to the target, and the AI judges the responses, adding {@code [AI test]} leads. Unlike
+     * {@link #analyzeRequests}, this sends real traffic, so it is scope-gated and confirmed every run.
+     * Called on the EDT from the right-click menu.
+     */
+    public void analyzeAndTestRequests(List<HttpRequestResponse> requests) {
+        if (requests == null || requests.isEmpty() || !ensureAiConfigured()) {
+            return;
+        }
+        // Scope is enforced: only in-scope requests are tested.
+        List<HttpRequestResponse> inScope = new ArrayList<>();
+        for (HttpRequestResponse rr : requests) {
+            if (isInScope(urlOf(rr))) {
+                inScope.add(rr);
+            }
+        }
+        if (inScope.isEmpty()) {
+            JOptionPane.showMessageDialog(dialogParent(),
+                    "None of the selected requests are in Burp's target scope, so nothing was tested.\n"
+                            + "Add the target to scope (Target > Scope), then try again.",
+                    "AI analyze & test", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (!aiTaskRunning.compareAndSet(false, true)) {
+            JOptionPane.showMessageDialog(dialogParent(), "An AI task is already running. Wait for it to finish.",
+                    "AI analyze & test", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+
+        // Ask every run: how many requests may be sent (default 3, editable), and whether destructive
+        // methods are allowed. The spinner lets the number be changed each time.
+        JSpinner maxField = new JSpinner(new SpinnerNumberModel(3, 1, 50, 1));
+        JCheckBox allowDestructive = new JCheckBox("Allow destructive methods (DELETE, PUT, PATCH)", false);
+        Set<String> hosts = new LinkedHashSet<>();
+        for (HttpRequestResponse rr : inScope) {
+            String h = hostOf(rr);
+            if (!h.isEmpty()) {
+                hosts.add(h);
+            }
+        }
+        Object[] message = {
+                "The AI will build test requests and SEND them to the target, then judge the responses.",
+                "This sends REAL traffic (possible attack payloads). Only test targets you are authorized to test.",
+                " ",
+                "In scope and will be tested: " + inScope.size() + " request" + (inScope.size() == 1 ? "" : "s")
+                        + " on " + (hosts.isEmpty() ? "the target host" : String.join(", ", hosts)) + ".",
+                "Sent requests go through Burp and appear in your Proxy / Logger history.",
+                " ",
+                labeled("Max requests to send this run:", maxField),
+                allowDestructive
+        };
+        int choice = JOptionPane.showConfirmDialog(dialogParent(), message, "AI: analyze & test (sends traffic)",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) {
+            aiTaskRunning.set(false); // acquired above; release since the run was cancelled
+            return;
+        }
+        int maxRequests = (Integer) maxField.getValue();
+        runAnalyzeAndTest(inScope, maxRequests, allowDestructive.isSelected());
+    }
+
+    /**
+     * The analyse-and-test loop, on a background thread. For each in-scope request it asks the AI for probes,
+     * sends them (within the run's request budget, scope and method policy), and asks the AI to judge each
+     * response. Precondition: {@link #aiTaskRunning} is already set true; this clears it when finished.
+     */
+    private void runAnalyzeAndTest(List<HttpRequestResponse> items, int maxRequests, boolean destructiveOk) {
+        final AiSettings.Snapshot cfg = aiSettings.snapshot();
+        final AtomicInteger sent = new AtomicInteger();
+        final AtomicInteger found = new AtomicInteger();
+        detailTabs.setSelectedComponent(aiScroll);
+        aiOutput.setText(wrapHtml("<p><i>Analyzing and testing with " + Html.escape(cfg.model())
+                + "&hellip; sending up to " + maxRequests + " request(s) to the target.</i></p>"));
+        aiOutput.setCaretPosition(0);
+        setScanStatus("AI test: starting...");
+        logActivity("AI analyze & test started: up to " + maxRequests + " request(s) to the target, model "
+                + cfg.model() + (destructiveOk ? ", destructive methods allowed" : "") + ".");
+        SwingWorker<Void, Void> worker = new SwingWorker<>() {
+            int errors;
+            int skipped;
+
+            @Override
+            protected Void doInBackground() {
+                int budget = maxRequests;
+                for (HttpRequestResponse base : items) {
+                    if (budget <= 0 || unloaded || Thread.currentThread().isInterrupted()) {
+                        break;
+                    }
+                    List<AiTasks.Probe> probes;
+                    try {
+                        probes = AiTasks.proposeTests(cfg, base, budget);
+                    } catch (AiException | RuntimeException ex) {
+                        errors++;
+                        continue;
+                    }
+                    for (AiTasks.Probe probe : probes) {
+                        if (budget <= 0 || unloaded || Thread.currentThread().isInterrupted()) {
+                            break;
+                        }
+                        HttpRequestResponse result = sendProbe(base, probe, destructiveOk);
+                        if (result == null) {
+                            skipped++;
+                            continue; // out of scope, blocked method, or send failed (logged in sendProbe)
+                        }
+                        budget--;
+                        sent.incrementAndGet();
+                        SwingUtilities.invokeLater(() -> setScanStatus("AI test: sent " + sent.get()
+                                + " request(s), " + found.get() + " lead(s)..."));
+                        try {
+                            AiTasks.TestFinding tf = AiTasks.evaluateTest(cfg, probe.purpose(), result);
+                            if (tf != null) {
+                                onFinding(AiTasks.toTestFinding(tf, result), hostOf(result), urlOf(result), result);
+                                found.incrementAndGet();
+                            }
+                        } catch (AiException | RuntimeException ex) {
+                            errors++;
+                        }
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                aiTaskRunning.set(false);
+                finishAiTask();
+                final boolean cancelled = isCancelled();
+                final int errs = errors;
+                final int skip = skipped;
+                SwingUtilities.invokeLater(() -> {
+                    setScanStatus("AI test " + (cancelled ? "cancelled" : "complete") + ": sent " + sent.get()
+                            + " request(s), " + found.get() + " lead(s)"
+                            + (skip > 0 ? ", " + skip + " skipped" : "") + (errs > 0 ? ", " + errs + " failed" : "")
+                            + ".");
+                    aiOutput.setText(wrapHtml("<h2>AI analyze &amp; test</h2><p>Sent <b>" + sent.get()
+                            + "</b> request(s) to the target and added <b>" + found.get() + "</b> lead(s) to the "
+                            + "list" + (skip > 0 ? " (" + skip + " skipped: out of scope or blocked method)" : "")
+                            + (errs > 0 ? " (" + errs + " failed)" : "") + ".</p>"
+                            + "<p style='color:#777;'>Leads are tagged <code>[AI test]</code> and can be wrong; "
+                            + "confirm each one. The sent requests are in your Burp history.</p>"));
+                    aiOutput.setCaretPosition(0);
+                });
+                logActivity("AI analyze & test " + (cancelled ? "cancelled" : "finished") + ": sent " + sent.get()
+                        + ", leads " + found.get() + (skip > 0 ? ", skipped " + skip : "")
+                        + (errs > 0 ? ", failed " + errs : "") + ".");
+            }
+        };
+        startAiTask(worker);
+        worker.execute();
+    }
+
+    /**
+     * Builds a probe against the original request's service, enforces scope and the method policy, then sends
+     * it through Burp. Returns the sent request/response, or null if it was skipped or failed.
+     */
+    private HttpRequestResponse sendProbe(HttpRequestResponse base, AiTasks.Probe probe, boolean destructiveOk) {
+        try {
+            if (base.httpService() == null) {
+                return null;
+            }
+            // The AI saw only redacted evidence, so restore real auth headers, then make the request
+            // well-formed (CRLF, terminated headers) so it doesn't hang the way the Repeater send did.
+            String raw = AiTasks.ensureRequestWellFormed(AiTasks.restoreRedactedHeaders(probe.rawRequest(), base));
+            HttpRequest request = HttpRequest.httpRequest(base.httpService(), raw);
+            String url = request.url();
+            if (url == null || !isInScope(url)) {
+                logActivity("AI test skipped (out of scope): " + probe.purpose());
+                return null;
+            }
+            if (!destructiveOk && isDestructiveMethod(request.method())) {
+                logActivity("AI test skipped (blocked " + request.method() + " method): " + probe.purpose());
+                return null;
+            }
+            logActivity("AI test sending " + request.method() + " " + url + " \u2014 " + probe.purpose());
+            return api.http().sendRequest(request);
+        } catch (RuntimeException e) {
+            logActivity("AI test request could not be sent: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** Methods blocked by default because they tend to change or destroy state. */
+    private static boolean isDestructiveMethod(String method) {
+        if (method == null) {
+            return false;
+        }
+        switch (method.toUpperCase(Locale.ROOT)) {
+            case "DELETE":
+            case "PUT":
+            case "PATCH":
+            case "TRACE":
+            case "CONNECT":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** A label and a field on one line, for a JOptionPane message. */
+    private static JPanel labeled(String label, Component field) {
+        JPanel p = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 4, 0));
+        p.add(new JLabel(label));
+        p.add(field);
+        return p;
     }
 
     /**

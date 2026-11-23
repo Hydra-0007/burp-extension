@@ -21,15 +21,21 @@ import java.util.Optional;
  */
 public final class AiContextMenu implements ContextMenuItemsProvider {
 
-    /** Receives the request(s) the user chose, for AI analysis. */
+    /** Receives the request(s) the user chose, for AI analysis (read-only) or active testing. */
     public interface Analyzer {
         void analyze(List<HttpRequestResponse> requests);
     }
 
     private final Analyzer analyzer;
+    private final Analyzer tester;
 
-    public AiContextMenu(Analyzer analyzer) {
+    /**
+     * @param analyzer read-only analysis of the picked request(s); sends nothing to the target
+     * @param tester   active analyse-and-test; sends AI-built requests to the target (scope-gated, confirmed)
+     */
+    public AiContextMenu(Analyzer analyzer, Analyzer tester) {
         this.analyzer = analyzer;
+        this.tester = tester;
     }
 
     @Override
@@ -39,19 +45,29 @@ public final class AiContextMenu implements ContextMenuItemsProvider {
             return List.of();
         }
         int limit = DashboardTab.AI_DISCOVER_LIMIT;
-        String label;
+        String countLabel;
         if (requests.size() == 1) {
-            label = "Analyze request with AI";
+            countLabel = "request";
         } else if (requests.size() <= limit) {
-            label = "Analyze " + requests.size() + " requests with AI";
+            countLabel = requests.size() + " requests";
         } else {
-            // Only the first `limit` are actually sent; say so instead of over-promising.
-            label = "Analyze first " + limit + " of " + requests.size() + " requests with AI";
+            // Only the first `limit` are actually used; say so instead of over-promising.
+            countLabel = "first " + limit + " of " + requests.size() + " requests";
         }
-        JMenuItem item = new JMenuItem(label);
-        item.setToolTipText("Send the request(s) to your AI provider to look for issues (OWASP Top 10 Helper)");
-        item.addActionListener(e -> analyzer.analyze(requests));
-        return List.of(item);
+
+        // 1. Read-only analysis (the existing item; sends nothing to the target).
+        JMenuItem analyze = new JMenuItem("Analyze " + countLabel + " with AI");
+        analyze.setToolTipText("Send the request(s) to your AI provider to look for issues. Sends nothing to the "
+                + "target (OWASP Top 10 Helper).");
+        analyze.addActionListener(e -> analyzer.analyze(requests));
+
+        // 2. Active analyse-and-test (new): the AI builds test requests and the extension SENDS them.
+        JMenuItem test = new JMenuItem("Analyze & test " + countLabel + " with AI (sends traffic)");
+        test.setToolTipText("The AI builds test requests and SENDS them to the target (in-scope only, with "
+                + "confirmation), then reports what it finds (OWASP Top 10 Helper).");
+        test.addActionListener(e -> tester.analyze(requests));
+
+        return List.of(analyze, test);
     }
 
     /**

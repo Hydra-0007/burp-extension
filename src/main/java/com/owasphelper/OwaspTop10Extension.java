@@ -60,8 +60,10 @@ public class OwaspTop10Extension implements BurpExtension {
         api.extension().registerUnloadingHandler(websiteScanner::close);
         dashboard.enableScanning(websiteScanner, !community);
 
-        // Right-click "Analyze request with AI" in Proxy history, Repeater, Site map, and so on.
-        api.userInterface().registerContextMenuItemsProvider(new AiContextMenu(dashboard::analyzeRequests));
+        // Right-click AI items in Proxy history, Repeater, Site map, and so on: read-only "Analyze request
+        // with AI", and the active "Analyze & test ... (sends traffic)" which sends AI-built requests.
+        api.userInterface().registerContextMenuItemsProvider(
+                new AiContextMenu(dashboard::analyzeRequests, dashboard::analyzeAndTestRequests));
 
         String scanner;
         if (community) {
