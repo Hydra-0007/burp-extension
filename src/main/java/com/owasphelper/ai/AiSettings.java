@@ -28,6 +28,7 @@ public final class AiSettings {
     private static final String P_MODEL = "aiModel";
     private static final String P_MAX_TOKENS = "aiMaxTokens";
     private static final String P_TEMPERATURE = "aiTemperature";
+    private static final String P_JSON_MODE = "aiJsonMode";
 
     /**
      * An immutable copy of the settings for one request, safe to hand to a background thread.
@@ -36,7 +37,7 @@ public final class AiSettings {
      * @param temperature the sampling temperature, or null to send none
      */
     public record Snapshot(AiProvider provider, String baseUrl, String apiKey, String model,
-                           int maxTokens, Double temperature) {
+                           int maxTokens, Double temperature, boolean jsonMode) {
     }
 
     private final Preferences preferences;
@@ -48,6 +49,8 @@ public final class AiSettings {
     private String model = AiProvider.OLLAMA.defaultModel();
     private String maxTokens = AiProvider.OLLAMA.defaultMaxTokens();
     private String temperature = "";
+    /** Whether to ask the provider for strict JSON on the JSON tasks; on by default. */
+    private boolean jsonMode = true;
 
     public AiSettings(Preferences preferences) {
         this.preferences = preferences;
@@ -65,6 +68,8 @@ public final class AiSettings {
             String savedMaxTokens = pref(P_MAX_TOKENS);
             maxTokens = savedMaxTokens == null ? provider.defaultMaxTokens() : savedMaxTokens;
             temperature = orElse(pref(P_TEMPERATURE), "");
+            // Default on: only an explicit "false" disables it.
+            jsonMode = !"false".equals(pref(P_JSON_MODE));
         } catch (RuntimeException ignored) {
             // unreadable preferences: keep the defaults
         }
@@ -98,13 +103,17 @@ public final class AiSettings {
         return temperature;
     }
 
+    public synchronized boolean jsonMode() {
+        return jsonMode;
+    }
+
     /** Whether a request can be attempted: the assistant is on and an endpoint and model are set. */
     public synchronized boolean isConfigured() {
         return enabled && !baseUrl.isBlank() && !model.isBlank();
     }
 
     public synchronized void update(boolean enabled, AiProvider provider, String baseUrl, String apiKey,
-                                    String model, String maxTokens, String temperature) {
+                                    String model, String maxTokens, String temperature, boolean jsonMode) {
         this.enabled = enabled;
         this.provider = provider == null ? AiProvider.OPENAI : provider;
         this.baseUrl = baseUrl == null ? "" : baseUrl.trim();
@@ -112,6 +121,7 @@ public final class AiSettings {
         this.model = model == null ? "" : model.trim();
         this.maxTokens = maxTokens == null ? "" : maxTokens.trim();
         this.temperature = temperature == null ? "" : temperature.trim();
+        this.jsonMode = jsonMode;
         save();
     }
 
@@ -124,6 +134,7 @@ public final class AiSettings {
             preferences.setString(P_MODEL, model);
             preferences.setString(P_MAX_TOKENS, maxTokens);
             preferences.setString(P_TEMPERATURE, temperature);
+            preferences.setString(P_JSON_MODE, Boolean.toString(jsonMode));
         } catch (RuntimeException ignored) {
             // the choice still applies to this session even if it can't be persisted
         }
@@ -132,12 +143,18 @@ public final class AiSettings {
     /** An immutable copy for a request, with the key resolved from the environment if none is saved. */
     public static Snapshot snapshotOf(AiProvider provider, String baseUrl, String apiKey, String model,
                                       String maxTokens, String temperature) {
+        return snapshotOf(provider, baseUrl, apiKey, model, maxTokens, temperature, true);
+    }
+
+    public static Snapshot snapshotOf(AiProvider provider, String baseUrl, String apiKey, String model,
+                                      String maxTokens, String temperature, boolean jsonMode) {
         return new Snapshot(provider, baseUrl == null ? "" : baseUrl.trim(), resolveKey(apiKey),
-                model == null ? "" : model.trim(), parseMaxTokens(maxTokens), parseTemperature(temperature));
+                model == null ? "" : model.trim(), parseMaxTokens(maxTokens), parseTemperature(temperature),
+                jsonMode);
     }
 
     public synchronized Snapshot snapshot() {
-        return snapshotOf(provider, baseUrl, apiKey, model, maxTokens, temperature);
+        return snapshotOf(provider, baseUrl, apiKey, model, maxTokens, temperature, jsonMode);
     }
 
     private static String resolveKey(String apiKey) {

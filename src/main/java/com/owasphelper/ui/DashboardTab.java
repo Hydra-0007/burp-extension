@@ -24,6 +24,7 @@ import com.owasphelper.report.ReportFormat;
 import com.owasphelper.report.ReportWriter;
 import com.owasphelper.scan.FindingListener;
 import com.owasphelper.scan.WebsiteScanner;
+import com.owasphelper.settings.CheckSettings;
 import com.owasphelper.settings.EditionSetting;
 import com.owasphelper.store.FindingStore;
 import com.owasphelper.store.SavedFinding;
@@ -155,12 +156,16 @@ public final class DashboardTab implements FindingListener {
     private final AtomicBoolean aiTaskRunning = new AtomicBoolean();
     private final JButton scanCapturedButton = new JButton("Scan captured traffic");
     private final JButton crawlScanButton = new JButton("Crawl & scan site...");
+    private final JButton checksButton = new JButton("Checks...");
     private final JLabel scanStatus = new JLabel(" ");
     private final JButton cancelAiButton = new JButton("Cancel AI task");
     /** The running whole-list AI task (review or discovery), so the Cancel button can stop it. */
     private volatile SwingWorker<Void, Void> aiTaskWorker;
     /** Runs the on-demand scans; set by {@link #enableScanning} once the checks exist. */
     private WebsiteScanner webScanner;
+    /** Per-check on/off settings and the ids offered in the "Checks..." dialog; set by {@link #enableCheckConfig}. */
+    private CheckSettings checkSettings;
+    private List<String> configurableCheckIds = List.of();
     private volatile SwingWorker<String, Void> aiWorker;
     private final Map<String, Row> rowsByKey = new HashMap<>();
     /**
@@ -275,6 +280,9 @@ public final class DashboardTab implements FindingListener {
         crawlScanButton.setEnabled(false);
         crawlScanButton.setToolTipText("Crawl and scan a whole site (Burp Professional)");
         crawlScanButton.addActionListener(e -> crawlScanSite());
+        checksButton.setEnabled(false);
+        checksButton.setToolTipText("Turn individual checks on or off");
+        checksButton.addActionListener(e -> openCheckConfig());
 
         JButton export = new JButton("Export...");
         export.setToolTipText("Save the listed findings as an HTML, CSV or JSON report");
@@ -314,6 +322,8 @@ public final class DashboardTab implements FindingListener {
         buttons.add(Box.createHorizontalStrut(6));
         buttons.add(crawlScanButton);
         buttons.add(Box.createHorizontalStrut(12));
+        buttons.add(checksButton);
+        buttons.add(Box.createHorizontalStrut(6));
         buttons.add(export);
         buttons.add(Box.createHorizontalStrut(6));
         buttons.add(aiButton);
@@ -405,6 +415,27 @@ public final class DashboardTab implements FindingListener {
                         + "Burp Community has none.");
             }
         });
+    }
+
+    /**
+     * Enables the "Checks..." button once the check settings exist, so the user can turn individual checks
+     * on or off. In Burp Community {@code checkIds} omits the active check, which needs Burp's scanner.
+     *
+     * @param settings the per-check on/off store
+     * @param checkIds the ids to offer, in display order
+     */
+    public void enableCheckConfig(CheckSettings settings, List<String> checkIds) {
+        this.checkSettings = settings;
+        this.configurableCheckIds = checkIds == null ? List.of() : List.copyOf(checkIds);
+        SwingUtilities.invokeLater(() ->
+                checksButton.setEnabled(settings != null && !configurableCheckIds.isEmpty()));
+    }
+
+    private void openCheckConfig() {
+        if (checkSettings == null || configurableCheckIds.isEmpty()) {
+            return;
+        }
+        CheckConfigDialog.open(dialogParent(), checkSettings, configurableCheckIds);
     }
 
     /** Option A: re-run the passive checks over the traffic Burp already captured. Sends no new requests. */

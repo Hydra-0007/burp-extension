@@ -17,6 +17,7 @@ import burp.api.montoya.scanner.audit.issues.AuditIssue;
 
 import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
+import com.owasphelper.scan.CheckToggle;
 import com.owasphelper.scan.Checks;
 import com.owasphelper.scan.OwaspPassiveScanCheck;
 import com.owasphelper.scan.checks.ActiveReflectedXssCheck;
@@ -214,6 +215,16 @@ public class RunChecks {
                 resp(200, List.of(h("Content-Type", "text/html")), "<html>app</html>"));
         check("session token in URL path", countName(f24, "Session token or credential in URL: jsessionid") == 1);
 
+        // 25. Per-check toggle: a disabled check is skipped, the others still run.
+        HttpRequest cReq = req("GET", "https://ex.com/", "ex.com", true, List.of());
+        HttpResponse cResp = resp(200, List.of(h("Content-Type", "text/html"),
+                h("Set-Cookie", "sessionid=abc; Path=/")), "<html>x</html>");
+        List<OwaspFinding> allOn = runToggled(cReq, cResp, id -> true);
+        List<OwaspFinding> cookieOff = runToggled(cReq, cResp, id -> !id.equals("cookie-security"));
+        check("cookie check runs when enabled", countName(allOn, "Cookie without") >= 1);
+        check("disabled check is skipped", countName(cookieOff, "Cookie without") == 0);
+        check("other checks still run when one is disabled", countName(cookieOff, "Missing ") >= 1);
+
         System.out.println();
         System.out.println("RESULTS: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
@@ -255,6 +266,16 @@ public class RunChecks {
         OwaspPassiveScanCheck instrumented =
                 new OwaspPassiveScanCheck(Checks.all(), (f, host, url, evidence) -> collected.add(f), null,
                         () -> OwaspEdition.OWASP_2025);
+        instrumented.doCheck(rr(request, response));
+        return collected;
+    }
+
+    /** Runs the checks with a per-check toggle, collecting the findings the listener receives. */
+    private static List<OwaspFinding> runToggled(HttpRequest request, HttpResponse response, CheckToggle toggle) {
+        List<OwaspFinding> collected = new ArrayList<>();
+        OwaspPassiveScanCheck instrumented =
+                new OwaspPassiveScanCheck(Checks.all(), (f, host, url, evidence) -> collected.add(f), null,
+                        () -> OwaspEdition.OWASP_2025, toggle);
         instrumented.doCheck(rr(request, response));
         return collected;
     }
