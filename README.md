@@ -228,8 +228,10 @@ Burp and choose **Do passive scan**, which runs these same checks through Burp S
 
 - Burp **crawls** the site from that URL, visiting pages and following links, adding what it finds to Burp's
   site map. The Montoya crawl runs no checks of its own, so once the crawl settles this extension runs its
-  **passive** checks over everything Burp has then captured (Proxy history and site map), and new findings
-  appear in the **OWASP Top 10** tab. A status line reports progress.
+  **passive** checks over what Burp has then captured **for that host** (and its subdomains) in the Proxy
+  history and site map, so a crawl of one site doesn't sweep in findings from unrelated browsing. New findings
+  appear in the **OWASP Top 10** tab. A status line reports progress. (The passive pass drives the dashboard;
+  Burp's own crawl and active audit are what add to the **Issues** list.)
 - Tick **Also actively audit** to additionally run an **active** scan, which sends real attack payloads
   (SQL-injection probes, the reflected-XSS canary, and Burp's own active checks) against the start URL and the
   in-scope site map. A second confirmation is required, because this attacks the target. That confirmation now
@@ -387,8 +389,10 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
   target; it only reads the request you picked.
 - **Analyze & test a request (sends traffic):** right-click a request and choose **Extensions → OWASP Top 10
   Helper → Analyze & test ... with AI (sends traffic)**. A dialog shows how many in-scope requests will be
-  tested, lets you set **how many requests may be sent this run** (default 3, editable each time), and whether
-  **destructive methods** (`DELETE`, `PUT`, `PATCH`, ...) are allowed (off by default). On confirm, the AI
+  tested, lets you set **how many requests may be sent this run** (default 3, editable each time, capped at the
+  first 20 in-scope requests), and whether **non-GET/POST methods** (`PUT`, `DELETE`, `PATCH`, and other
+  state-changing verbs) are allowed (off by default, so only `GET`, `HEAD`, `OPTIONS` and `POST` probes are
+  sent). On confirm, the AI
   builds probe requests, the extension **sends them to the target**, and the AI judges each response, adding
   `[AI test]` leads with the sent request and response as evidence (the proof highlighted). Only **in-scope**
   requests are tested, sent requests go through Burp and show in your Proxy/Logger history, and a **Cancel AI
@@ -398,14 +402,14 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
 
 - It runs **only when you click**. Nothing is sent while you browse. All AI features only **read** traffic
   except **Analyze & test a request**, which sends requests to the target (in-scope only, after a
-  confirmation, capped per run, with destructive methods blocked by default).
+  confirmation, capped per run, with non-GET/POST methods blocked by default).
 - Each request contains just one finding (or one captured request, for "Find issues in captured traffic") with
   its request and response, with **sensitive headers blanked** (`Cookie`, `Set-Cookie`, `Authorization`, CSRF
-  and session headers), **sensitively-named parameters blanked** in the URL query string and in form and JSON
-  bodies (for example `password`, `token`, `otp`, `sessionid`), common **secret token shapes redacted** (API
-  keys, bearer tokens, private keys, JWTs), and the messages **truncated**. Reports and prompts never include
-  your full session. This applies even with a local model, because an AI-suggested finding's text can be
-  exported to a report.
+  and session headers), **sensitively-named parameters blanked** in the URL query string and in form, JSON,
+  multipart and XML bodies (for example `password`, `token`, `otp`, `sessionid`, an OAuth `code`, a request
+  `signature`), common **secret token shapes redacted** (API keys, bearer tokens, private keys including
+  encrypted ones, JWTs), and the messages **truncated**. Reports and prompts never include your full session.
+  This applies even with a local model, because an AI-suggested finding's text can be exported to a report.
 - When you send an AI-built test request to Repeater, the redacted `Cookie` and `Authorization` header values
   are restored from the original request, so the test runs authenticated. The body can still be redacted or
   truncated, so review it before sending.

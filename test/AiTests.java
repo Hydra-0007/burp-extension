@@ -3,6 +3,7 @@ package com.owasphelper.ai;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
 import com.owasphelper.model.OwaspCategory;
+import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.util.Json;
 import com.sun.net.httpserver.HttpServer;
@@ -32,8 +33,10 @@ public final class AiTests {
 
     public static void main(String[] args) throws Exception {
         jsonTests();
+        parseFirstTests();
         redactorTests();
         redactorNameAndBodyTests();
+        redactorBodyFormatTests();
         requestBodyTests();
         settingsTests();
         requestShapeTests();
@@ -78,6 +81,59 @@ public final class AiTests {
             threw = true;
         }
         check("invalid json throws", threw);
+    }
+
+    // ---- AiTasks.parseFirst: pull JSON out of a reply that wraps it in prose/fences ----
+
+    private static void parseFirstTests() {
+        System.out.println("AiTasks.parseFirst");
+        Object arr = AiTasks.parseFirst("Findings [2 total]:\n```json\n[{\"a\":1}]\n```", '[', ']');
+        check("array after a prose bracket parsed", Json.asArray(arr) != null && Json.asArray(arr).size() == 1);
+
+        Object obj = AiTasks.parseFirst("note {not json} then {\"verdict\":\"real\"}", '{', '}');
+        check("object after non-JSON braces parsed",
+                Json.asObject(obj) != null && "real".equals(Json.asObject(obj).get("verdict")));
+
+        check("plain array still parsed", Json.asArray(AiTasks.parseFirst("[1,2,3]", '[', ']')).size() == 3);
+        check("no JSON present -> null", AiTasks.parseFirst("just prose, no json", '{', '}') == null);
+    }
+
+    // ---- redaction: content-type-aware bodies and extra secret names/shapes ----
+
+    private static void redactorBodyFormatTests() {
+        System.out.println("Redactor (body formats and extra secrets)");
+
+        // multipart/form-data: a sensitive part is redacted, a non-sensitive part kept.
+        String multipart = "POST /u HTTP/1.1\r\nHost: a\r\nContent-Type: multipart/form-data; boundary=XX\r\n\r\n"
+                + "--XX\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nhunter2\r\n"
+                + "--XX\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\nkeepme\r\n--XX--\r\n";
+        String redMulti = Redactor.redact(multipart);
+        check("multipart password redacted", !redMulti.contains("hunter2"));
+        check("multipart non-sensitive part kept", redMulti.contains("keepme"));
+
+        // XML: sensitive element text redacted, others kept.
+        String xml = "POST /s HTTP/1.1\r\nHost: a\r\nContent-Type: text/xml\r\n\r\n"
+                + "<login><user>bob</user><password>hunter2</password></login>";
+        String redXml = Redactor.redact(xml);
+        check("xml password redacted", !redXml.contains("hunter2"));
+        check("xml non-sensitive element kept", redXml.contains("<user>bob</user>"));
+
+        // OAuth "code" in the query string is redacted, but "country_code" is left intact.
+        String country = "GET /x?country_code=US&code=SplxlOBeZQQYbYS6WxSbIA HTTP/1.1\r\nHost: a\r\n\r\n";
+        String redCountry = Redactor.redact(country);
+        check("bare code redacted", !redCountry.contains("SplxlOBeZQQYbYS6WxSbIA"));
+        check("country_code kept", redCountry.contains("country_code=US"));
+
+        // AWS signature in the query string.
+        String sig = "GET /f?X-Amz-Signature=deadbeefcafe1234&x=1 HTTP/1.1\r\nHost: a\r\n\r\n";
+        String redSig = Redactor.redact(sig);
+        check("aws signature redacted", !redSig.contains("deadbeefcafe1234"));
+        check("signature sibling kept", redSig.contains("x=1"));
+
+        // Encrypted private key block (not RSA/EC/etc.) is still redacted.
+        String enc = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
+                + "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFsecretbytes\n-----END ENCRYPTED PRIVATE KEY-----";
+        check("encrypted private key redacted", !Redactor.redact(enc).contains("MIIFsecretbytes"));
     }
 
     // ---- redaction ----
@@ -345,6 +401,26 @@ public final class AiTests {
             responseBody = "{\"choices\":[{\"message\":{\"content\":" + Json.quote(verdict) + "}}]}";
             AiTasks.TestFinding tf = AiTasks.evaluateTest(snapshot(base, "k"), "p", null);
             check("evaluateTest confirmed parsed", tf != null && tf.confirmed() && "SQLi".equals(tf.issue()));
+
+            // 10b. Negated verdicts must not read as confirmed; "possible" is kept as a possible lead.
+            responseBody = reply("{\"verdict\":\"unconfirmed\"}");
+            check("evaluateTest 'unconfirmed' -> null", AiTasks.evaluateTest(snapshot(base, "k"), "p", null) == null);
+            responseBody = reply("{\"verdict\":\"not confirmed\"}");
+            check("evaluateTest 'not confirmed' -> null", AiTasks.evaluateTest(snapshot(base, "k"), "p", null) == null);
+            responseBody = reply("{\"verdict\":\"possible\",\"issue\":\"X\",\"severity\":\"low\"}");
+            AiTasks.TestFinding possible = AiTasks.evaluateTest(snapshot(base, "k"), "p", null);
+            check("evaluateTest 'possible' -> possible lead", possible != null && !possible.confirmed());
+
+            // 11. review verdict mapping: negated "false" reads as real; plain false_positive as FP.
+            OwaspFinding dummy = OwaspFinding.of(OwaspCategory.INJECTION, "x").build();
+            responseBody = reply("{\"verdict\":\"false_positive\",\"reason\":\"r\"}");
+            check("review false_positive",
+                    reviewVerdict(base, dummy) == AiTasks.Verdict.LIKELY_FALSE_POSITIVE);
+            responseBody = reply("{\"verdict\":\"real\",\"reason\":\"r\"}");
+            check("review real", reviewVerdict(base, dummy) == AiTasks.Verdict.LIKELY_REAL);
+            responseBody = reply("{\"verdict\":\"not a false positive\",\"reason\":\"r\"}");
+            check("review 'not a false positive' -> real",
+                    reviewVerdict(base, dummy) == AiTasks.Verdict.LIKELY_REAL);
         } finally {
             server.stop(0);
         }
@@ -352,6 +428,15 @@ public final class AiTests {
 
     private static AiSettings.Snapshot snapshot(String base, String key) {
         return AiSettings.snapshotOf(AiProvider.CUSTOM, base, key, "test-model", "256", "0.2");
+    }
+
+    /** Wraps assistant content as an OpenAI-style chat-completions response body. */
+    private static String reply(String content) {
+        return "{\"choices\":[{\"message\":{\"content\":" + Json.quote(content) + "}}]}";
+    }
+
+    private static AiTasks.Verdict reviewVerdict(String base, OwaspFinding finding) throws Exception {
+        return AiTasks.review(snapshot(base, "k"), finding, OwaspEdition.OWASP_2025, "h", "u", null).verdict();
     }
 
     private static String errorFrom(String base) {

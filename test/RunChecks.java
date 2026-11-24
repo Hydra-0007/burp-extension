@@ -158,6 +158,12 @@ public class RunChecks {
         check("active XSS: non-HTML reflection -> no issue", activeIssueCount("JSON") == 0);
         check("active XSS: no reflection -> no issue", activeIssueCount("NONE") == 0);
 
+        // 15b. Attribute-context classification: break out only when the delimiting quote survives raw.
+        check("active XSS: double-quoted attr breakout -> issue", activeIssueCount("ATTR_DQ_BREAKOUT") == 1);
+        check("active XSS: single-quoted attr breakout -> issue", activeIssueCount("ATTR_SQ_BREAKOUT") == 1);
+        check("active XSS: single-quoted attr, quote encoded -> no issue", activeIssueCount("ATTR_SQ_SAFE") == 0);
+        check("active XSS: double-quoted attr, quote encoded -> no issue", activeIssueCount("ATTR_DQ_SAFE") == 0);
+
         // 19. Logout cookie (empty value + Max-Age=0) is not flagged for missing flags.
         List<OwaspFinding> f19 = run(scan, req("GET", "https://ex.com/logout", "ex.com", true, List.of()),
                 resp(200, List.of(h("Content-Type", "text/html"),
@@ -183,6 +189,31 @@ public class RunChecks {
                                 + "content=\"default-src 'self'\"></head></html>"));
         check("CSP meta suppresses missing-CSP", countName(f21, "Missing Content-Security-Policy") == 0);
 
+        // 22. Cookie whose name only contains "sid"/"auth" as a substring is not rated as a session cookie.
+        List<OwaspFinding> f22 = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html"),
+                        h("Set-Cookie", "inside_banner=1; Path=/")), "<html>x</html>"));
+        OwaspFinding noiseSecure = firstNamed(f22, "Cookie without Secure flag: inside_banner");
+        check("non-session cookie rated Low", noiseSecure != null && noiseSecure.severity().name().equals("LOW"));
+
+        List<OwaspFinding> f22b = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html"),
+                        h("Set-Cookie", "sessionid=1; Path=/")), "<html>x</html>"));
+        OwaspFinding sessSecure = firstNamed(f22b, "Cookie without Secure flag: sessionid");
+        check("session cookie rated Medium", sessSecure != null && sessSecure.severity().name().equals("MEDIUM"));
+
+        // 23. A product name with an incidental digit (AmazonS3) is not reported as version disclosure.
+        List<OwaspFinding> f23 = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "application/json"), h("Server", "AmazonS3")), "{}"));
+        check("product name with digit not flagged as version",
+                countName(f23, "Software/version disclosure in Server header") == 0);
+
+        // 24. Session token carried as a path/matrix parameter (;jsessionid=...), not a query parameter.
+        List<OwaspFinding> f24 = run(scan,
+                req("GET", "https://ex.com/app;jsessionid=0123456789ABCDEF", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html")), "<html>app</html>"));
+        check("session token in URL path", countName(f24, "Session token or credential in URL: jsessionid") == 1);
+
         System.out.println();
         System.out.println("RESULTS: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
@@ -204,6 +235,15 @@ public class RunChecks {
 
     private static long countName(List<OwaspFinding> findings, String nameSubstring) {
         return findings.stream().filter(f -> f.name().contains(nameSubstring)).count();
+    }
+
+    private static OwaspFinding firstNamed(List<OwaspFinding> findings, String nameSubstring) {
+        for (OwaspFinding f : findings) {
+            if (f.name().contains(nameSubstring)) {
+                return f;
+            }
+        }
+        return null;
     }
 
     private static long countCat(List<OwaspFinding> findings, String code) {
@@ -245,6 +285,8 @@ public class RunChecks {
         Http http = (Http) Proxy.newProxyInstance(cl, new Class<?>[]{Http.class}, (p, m, a) -> {
             if (m.getName().equals("sendRequest")) {
                 String payload = payloadHolder[0];
+                // payload is canary + "<\"'>"; recover the canary (minus the 4-char dangerous suffix).
+                String canary = payload.length() >= 4 ? payload.substring(0, payload.length() - 4) : payload;
                 String contentType = "text/html";
                 String body;
                 switch (mode) {
@@ -257,6 +299,22 @@ public class RunChecks {
                     case "JSON":
                         body = "<div>" + payload + "</div>";
                         contentType = "application/json";
+                        break;
+                    case "ATTR_DQ_BREAKOUT":
+                        // Double-quoted attribute, payload raw: the raw '"' closes the value -> exploitable.
+                        body = "<input value=\"" + payload + "\">";
+                        break;
+                    case "ATTR_SQ_BREAKOUT":
+                        // Single-quoted attribute, payload raw: the raw ''' closes the value -> exploitable.
+                        body = "<input value='" + payload + "'>";
+                        break;
+                    case "ATTR_SQ_SAFE":
+                        // Single-quoted attribute but the ''' is encoded: nothing closes the value -> safe.
+                        body = "<input value='" + canary + "<\"&#39;>'>";
+                        break;
+                    case "ATTR_DQ_SAFE":
+                        // Double-quoted attribute but the '"' is encoded: nothing closes the value -> safe.
+                        body = "<input value=\"" + canary + "&lt;&quot;'&gt;\">";
                         break;
                     default:
                         body = "<div>nothing reflected</div>";

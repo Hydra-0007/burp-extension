@@ -96,10 +96,17 @@ public final class AiTasks {
         if (verdict == null) {
             return Verdict.UNCERTAIN;
         }
-        if (verdict.contains("false")) {
+        String v = verdict.strip();
+        // "false" is only a false-positive verdict when it is not negated: "not a false positive" and
+        // "real, not false" are real. Check the negation before the plain "false" test.
+        boolean mentionsFalse = v.contains("false") || v.startsWith("fp");
+        boolean negatesFalse = v.contains("not ") || v.contains("n't") || v.contains("no false");
+        boolean mentionsReal = v.startsWith("real") || v.startsWith("true") || v.equals("tp")
+                || v.contains("true positive") || v.startsWith("likely real");
+        if (mentionsFalse && !negatesFalse) {
             return Verdict.LIKELY_FALSE_POSITIVE;
         }
-        if (verdict.contains("real") || verdict.contains("true") || verdict.contains("positive")) {
+        if (mentionsReal || v.contains("real") || v.contains("positive")) {
             return Verdict.LIKELY_REAL;
         }
         return Verdict.UNCERTAIN;
@@ -262,10 +269,19 @@ public final class AiTasks {
             return null;
         }
         String verdict = lower(Json.asString(obj.get("verdict")));
-        if (verdict == null || verdict.contains("no")) {
+        if (verdict == null) {
             return null;
         }
-        boolean confirmed = verdict.contains("confirm");
+        String v = verdict.strip();
+        // Negations first, so "unconfirmed" and "not confirmed" don't read as "confirmed". "no", an empty
+        // or any unrecognised verdict reports nothing, so the tool never invents a finding from a non-answer.
+        boolean negated = v.startsWith("un") || v.contains("not ") || v.contains("n't")
+                || v.equals("no") || v.startsWith("no ") || v.startsWith("no,") || v.contains("none");
+        boolean confirmed = !negated && v.contains("confirm");
+        boolean possible = !negated && (v.contains("possib") || v.contains("likely") || v.contains("maybe"));
+        if (!confirmed && !possible) {
+            return null;
+        }
         String issue = trimName(Json.asString(obj.get("issue")));
         if (issue.isEmpty()) {
             issue = confirmed ? "Confirmed issue" : "Possible issue";
@@ -436,36 +452,37 @@ public final class AiTasks {
         if (text == null) {
             return null;
         }
-        int start = text.indexOf(open);
-        if (start < 0) {
-            return null;
-        }
-        int depth = 0;
-        boolean inString = false;
-        boolean escaped = false;
-        for (int i = start; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (inString) {
-                if (escaped) {
-                    escaped = false;
-                } else if (c == '\\') {
-                    escaped = true;
-                } else if (c == '"') {
-                    inString = false;
+        // Try each candidate opener. The first one may be prose rather than the JSON value, e.g. the "["
+        // in "Findings [2 total]:" before a ```json array, so when a balanced region does not parse, fall
+        // through to the next opener instead of giving up.
+        for (int start = text.indexOf(open); start >= 0; start = text.indexOf(open, start + 1)) {
+            int depth = 0;
+            boolean inString = false;
+            boolean escaped = false;
+            for (int i = start; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (inString) {
+                    if (escaped) {
+                        escaped = false;
+                    } else if (c == '\\') {
+                        escaped = true;
+                    } else if (c == '"') {
+                        inString = false;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if (c == '"') {
-                inString = true;
-            } else if (c == open) {
-                depth++;
-            } else if (c == close) {
-                depth--;
-                if (depth == 0) {
-                    try {
-                        return Json.parse(text.substring(start, i + 1));
-                    } catch (RuntimeException e) {
-                        return null;
+                if (c == '"') {
+                    inString = true;
+                } else if (c == open) {
+                    depth++;
+                } else if (c == close) {
+                    depth--;
+                    if (depth == 0) {
+                        try {
+                            return Json.parse(text.substring(start, i + 1));
+                        } catch (RuntimeException e) {
+                            break; // this region is not valid JSON; try the next opener
+                        }
                     }
                 }
             }

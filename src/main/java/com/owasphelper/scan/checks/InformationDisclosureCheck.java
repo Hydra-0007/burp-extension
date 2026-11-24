@@ -12,6 +12,7 @@ import com.owasphelper.util.Http;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /** Supply chain (outdated components): flags response headers that disclose software names and versions. */
 public final class InformationDisclosureCheck implements Check {
@@ -21,6 +22,10 @@ public final class InformationDisclosureCheck implements Check {
     private static final String[] VERSION_HEADERS = {
             "Server", "X-Powered-By", "X-AspNet-Version", "X-AspNetMvc-Version", "X-Generator"
     };
+
+    // A version-like token: a dotted number (1.2, 8.1.2) or a "product/<digit>" banner (nginx/1.25).
+    // A bare digit inside a product name (AmazonS3, ECS) is not a version, so it is not flagged.
+    private static final Pattern VERSION_LIKE = Pattern.compile("\\d+\\.\\d|/\\s*\\d");
 
     @Override
     public String id() {
@@ -37,9 +42,10 @@ public final class InformationDisclosureCheck implements Check {
                 continue;
             }
             boolean dedicatedVersionHeader = header.toLowerCase(Locale.ROOT).contains("version");
-            boolean hasDigit = value.chars().anyMatch(Character::isDigit);
-            // Suppress noise: a bare "Server: nginx" with no version is less interesting.
-            if (!dedicatedVersionHeader && !hasDigit) {
+            boolean hasVersion = VERSION_LIKE.matcher(value).find();
+            // Suppress noise: a bare "Server: nginx" or a product name with an incidental digit ("AmazonS3")
+            // is less interesting than an actual version number.
+            if (!dedicatedVersionHeader && !hasVersion) {
                 continue;
             }
 

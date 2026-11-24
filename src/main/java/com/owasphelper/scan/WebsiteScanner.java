@@ -208,6 +208,14 @@ public final class WebsiteScanner {
 
     /** Proxy history + Site map, de-duplicated by method and URL, newest copy of each kept, with a response. */
     private List<HttpRequestResponse> collectCaptured(boolean inScopeOnly) {
+        return collectCaptured(inScopeOnly, null);
+    }
+
+    /**
+     * As {@link #collectCaptured(boolean)}, but when {@code hostFilter} is non-null only requests to that
+     * host (or a subdomain of it) are kept.
+     */
+    private List<HttpRequestResponse> collectCaptured(boolean inScopeOnly, String hostFilter) {
         Map<String, HttpRequestResponse> unique = new LinkedHashMap<>();
         try {
             for (ProxyHttpRequestResponse p : api.proxy().history()) {
@@ -216,7 +224,7 @@ public final class WebsiteScanner {
                 if (p == null || !p.hasResponse()) {
                     continue;
                 }
-                add(unique, p.finalRequest(), rrOf(p.finalRequest(), p.originalResponse()), inScopeOnly);
+                add(unique, p.finalRequest(), rrOf(p.finalRequest(), p.originalResponse()), inScopeOnly, hostFilter);
             }
         } catch (RuntimeException | LinkageError e) {
             log("Could not read the Proxy history: " + e);
@@ -226,7 +234,7 @@ public final class WebsiteScanner {
                 if (rr == null || rr.response() == null) {
                     continue;
                 }
-                add(unique, rr.request(), rr, inScopeOnly);
+                add(unique, rr.request(), rr, inScopeOnly, hostFilter);
             }
         } catch (RuntimeException | LinkageError e) {
             log("Could not read the Site map: " + e);
@@ -235,7 +243,7 @@ public final class WebsiteScanner {
     }
 
     private void add(Map<String, HttpRequestResponse> unique, HttpRequest request, HttpRequestResponse rr,
-                     boolean inScopeOnly) {
+                     boolean inScopeOnly, String hostFilter) {
         if (request == null || rr == null) {
             return;
         }
@@ -243,8 +251,22 @@ public final class WebsiteScanner {
         if (url.isEmpty() || (inScopeOnly && !inScope(url))) {
             return;
         }
-        // put, not putIfAbsent: keep the newest copy of each method + URL (Proxy history is oldest-first).
-        unique.put(safeMethod(request) + " " + url, rr);
+        if (hostFilter != null && !hostMatches(url, hostFilter)) {
+            return;
+        }
+        // Keep the newest copy of each method + URL, and move a re-seen key to the end so iteration order
+        // runs oldest-first (Proxy history is oldest-first). A plain put() would leave a re-seen key in its
+        // original early position, so "most recent N" would miss a page that was revisited recently.
+        String key = safeMethod(request) + " " + url;
+        unique.remove(key);
+        unique.put(key, rr);
+    }
+
+    /** True when the URL's host equals {@code hostFilter} or is a subdomain of it (case-insensitive). */
+    private static boolean hostMatches(String url, String hostFilter) {
+        String host = hostOfUrl(url).toLowerCase(Locale.ROOT);
+        String filter = hostFilter.toLowerCase(Locale.ROOT);
+        return !host.isEmpty() && (host.equals(filter) || host.endsWith("." + filter));
     }
 
     private HttpRequestResponse rrOf(HttpRequest request, burp.api.montoya.http.message.responses.HttpResponse resp) {
@@ -291,8 +313,9 @@ public final class WebsiteScanner {
                         progress.update("Crawl started from " + seed + ".");
                     }
                     // The Montoya crawl is crawl-only (it runs no checks), so once it settles we run this
-                    // extension's passive checks over everything Burp now has. See runPassiveAfterCrawl.
-                    runPassiveAfterCrawl(crawl, activeAudit, progress);
+                    // extension's passive checks over what Burp captured for the crawled host. See
+                    // runPassiveAfterCrawl.
+                    runPassiveAfterCrawl(crawl, activeAudit, hostOfUrl(seed), progress);
                 } catch (RuntimeException | LinkageError e) {
                     log("Could not start the crawl/audit: " + e);
                     progress.done("Could not start the scan. Burp's scanner is available in Burp Professional only. ("
@@ -385,14 +408,20 @@ public final class WebsiteScanner {
     }
 
     /**
-     * Waits for the crawl to settle, then runs this extension's passive checks over Burp's captured traffic
-     * (Proxy history + Site map), so findings from the crawled pages reach the dashboard and Issues list.
+     * Waits for the crawl to settle, then runs this extension's passive checks over the traffic Burp
+     * captured for the crawled host (Proxy history + Site map), so findings from the crawled pages reach
+     * the dashboard. The passive re-check drives the dashboard only; Burp's own crawl and active audit are
+     * what populate the Issues list.
+     *
+     * <p>The pass is limited to {@code seedHost} (and its subdomains) so a crawl of one site does not sweep
+     * in findings from unrelated browsing already in the history. When the host can't be determined it
+     * falls back to all captured traffic.</p>
      *
      * <p>The Montoya API gives no crawl-completion callback, so completion is inferred: the crawl's request
      * count is polled until it stops rising (or an overall timeout). This is a best-effort heuristic; it only
      * reads traffic and never sends anything. Verify the exact behaviour in Burp.</p>
      */
-    private void runPassiveAfterCrawl(Crawl crawl, boolean alsoAuditing, Progress progress) {
+    private void runPassiveAfterCrawl(Crawl crawl, boolean alsoAuditing, String seedHost, Progress progress) {
         long start = System.nanoTime();
         int last = -1;
         int stable = 0;
@@ -437,7 +466,8 @@ public final class WebsiteScanner {
             return;
         }
 
-        List<HttpRequestResponse> items = collectCaptured(false);
+        String hostFilter = seedHost == null || seedHost.isEmpty() ? null : seedHost;
+        List<HttpRequestResponse> items = collectCaptured(false, hostFilter);
         int total = items.size();
         int done = 0;
         int step = Math.max(1, total / 100);
