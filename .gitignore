@@ -2,6 +2,8 @@
 build/
 out/
 .gradle/
+# The compiled extension jar is no longer committed; it is built (CI attaches it to releases).
+dist/
 
 # Local Montoya jar used only for manual javac verification
 lib/

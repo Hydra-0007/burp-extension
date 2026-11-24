@@ -29,13 +29,24 @@ public final class OwaspPassiveScanCheck {
     private final FindingListener listener;
     private final Logging logging;
     private final Supplier<OwaspEdition> edition;
+    private final CheckToggle toggle;
 
     public OwaspPassiveScanCheck(List<Check> checks, FindingListener listener, Logging logging,
                                  Supplier<OwaspEdition> edition) {
+        this(checks, listener, logging, edition, null);
+    }
+
+    /**
+     * @param toggle decides which checks run, or null to run them all (used by the test harness and when
+     *               no settings are available)
+     */
+    public OwaspPassiveScanCheck(List<Check> checks, FindingListener listener, Logging logging,
+                                 Supplier<OwaspEdition> edition, CheckToggle toggle) {
         this.checks = checks;
         this.listener = listener;
         this.logging = logging;
         this.edition = edition;
+        this.toggle = toggle;
     }
 
     public String checkName() {
@@ -91,6 +102,9 @@ public final class OwaspPassiveScanCheck {
         }
 
         for (Check check : checks) {
+            if (toggle != null && !toggle.isEnabled(check.id())) {
+                continue; // the user turned this check off
+            }
             try {
                 List<OwaspFinding> findings = check.run(ctx);
                 if (findings == null) {

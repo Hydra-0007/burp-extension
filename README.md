@@ -108,13 +108,13 @@ build/libs/owasp-top10-helper.jar
 The Montoya API is a `compileOnly` dependency (Burp provides it at runtime), so it is **not** bundled.
 The jar contains only this extension's classes.
 
-> A prebuilt jar is also included at `dist/owasp-top10-helper.jar` for convenience.
+> **Prebuilt jar:** a jar is built by CI on every push and attached to each [GitHub Release](https://github.com/Hydra-0007/burp-extension/releases) (and to every CI run as a build artifact), so you can download one instead of building. It is no longer committed to the repository, so the source and the shipped jar can't drift apart.
 
 ## Load into Burp
 
 1. **Extensions → Installed → Add**.
 2. Extension type: **Java**.
-3. Select the jar: the prebuilt `dist/owasp-top10-helper.jar`, or your own build in `build/libs/`.
+3. Select the jar: one downloaded from the [latest Release](https://github.com/Hydra-0007/burp-extension/releases), or your own build in `build/libs/`.
 4. Check the **Output** tab for the startup banner. It prints the Burp edition, how the checks run, the OWASP
    edition in use, how many saved findings it restored, and the registered checks.
 
@@ -195,9 +195,19 @@ The **AI** column shows the verdict from **Review listed findings** (blank until
 
 The toolbar has the OWASP edition drop-down (see [OWASP Top 10 edition](#owasp-top-10-edition)), the two scope
 filter buttons described below, **Scan captured traffic** and **Crawl & scan site...** (see
-[Scanning on demand](#scanning-on-demand)), **Export...** (see [Exporting a report](#exporting-a-report)), the
+[Scanning on demand](#scanning-on-demand)), **Checks...** (see [Turning checks on and off](#turning-checks-on-and-off)),
+**Export...** (see [Exporting a report](#exporting-a-report)), the
 **AI ▾** menu (see [AI assistant](#ai-assistant-optional)), and **Clear**, which asks for confirmation and then
 removes every finding from the list and, in Burp Pro, from the project.
+
+### Turning checks on and off
+
+**Checks...** opens a dialog listing every check with a tick box, so you can switch individual checks off (for
+example to silence a noisy one for a particular target) without rebuilding the extension. **Enable all** and
+**Disable all** toggle the whole list at once. The choice is saved in Burp's user preferences, so it applies to
+every project and survives a restart, and it takes effect on the next scan or live response — findings already
+listed stay. The active reflected-XSS check appears in the list in Burp Professional (Burp Community has no
+scanner to run it).
 
 Two buttons filter the list by Burp's target scope:
 
@@ -350,6 +360,10 @@ Open **AI ▾ → Settings...** on the **OWASP Top 10** tab and fill in:
   `max_completion_tokens` and to every other provider as `max_tokens`.
 - **Temperature** — blank uses the provider default; lower is more focused (`0.2` suits security work). Must
   be between 0 and 2.
+- **Request strict JSON from the model** — on by default. The review, issue-discovery and test-request tasks
+  ask the provider to reply with strict JSON (the OpenAI-compatible `response_format` field) so the reply is
+  parsed reliably rather than scraped out of prose. Providers that don't recognise the field ignore it; turn
+  this off only for the rare endpoint that rejects it.
 
 **Detect local AI** asks a server running on your machine which models it has, so you don't have to remember
 or type model names, which is handy when you keep several. It probes the Base URL you entered and the usual

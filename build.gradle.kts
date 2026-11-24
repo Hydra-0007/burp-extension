@@ -21,4 +21,8 @@ tasks.withType<JavaCompile> {
 tasks.jar {
     archiveBaseName.set("owasp-top10-helper")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    // Deterministic jar: stable entry order and no timestamps, so the same source always produces the
+    // same bytes. Makes the CI-built release artifact reproducible.
+    isReproducibleFileOrder = true
+    isPreserveFileTimestamps = false
 }

@@ -53,6 +53,7 @@ public final class AiSettingsDialog {
         JPasswordField apiKey = new JPasswordField(32);
         JTextField maxTokens = new JTextField(8);
         JTextField temperature = new JTextField(8);
+        JCheckBox jsonMode = new JCheckBox("Request strict JSON from the model", settings.jsonMode());
 
         provider.setSelectedItem(settings.provider());
         baseUrl.setText(settings.baseUrl());
@@ -68,6 +69,8 @@ public final class AiSettingsDialog {
         maxTokens.setToolTipText("Longest reply, in tokens. Leave blank to let the provider decide (best for "
                 + "models that think before answering, where a small cap can be used up before any answer).");
         temperature.setToolTipText("Blank uses the provider default. Lower is more focused; 0.2 suits security use.");
+        jsonMode.setToolTipText("Ask the provider for strict JSON (response_format) on the review, discovery "
+                + "and test tasks so replies parse reliably. Turn off only if your endpoint rejects it.");
 
         // Picking a provider fills in its endpoint, a suggested model and its suggested reply limit; added
         // after the initial values so it doesn't overwrite the loaded settings on open.
@@ -99,6 +102,12 @@ public final class AiSettingsDialog {
         row = addRow(form, c, row, "Model:", model);
         row = addRow(form, c, row, "Max tokens:", maxTokens);
         row = addRow(form, c, row, "Temperature:", temperature);
+
+        c.gridx = 0;
+        c.gridy = row++;
+        c.gridwidth = 2;
+        form.add(jsonMode, c);
+        c.gridwidth = 1;
 
         JTextArea status = new JTextArea(3, 32);
         status.setEditable(false);
@@ -166,7 +175,7 @@ public final class AiSettingsDialog {
             status.setText("Testing...");
             AiSettings.Snapshot cfg = AiSettings.snapshotOf((AiProvider) provider.getSelectedItem(),
                     baseUrl.getText(), new String(apiKey.getPassword()), modelText(model),
-                    maxTokens.getText(), temperature.getText());
+                    maxTokens.getText(), temperature.getText(), jsonMode.isSelected());
             new SwingWorker<String, Void>() {
                 @Override
                 protected String doInBackground() throws Exception {
@@ -204,7 +213,8 @@ public final class AiSettingsDialog {
                 return;
             }
             settings.update(enabled.isSelected(), (AiProvider) provider.getSelectedItem(), baseUrl.getText(),
-                    new String(apiKey.getPassword()), modelText(model), maxTokens.getText(), temperature.getText());
+                    new String(apiKey.getPassword()), modelText(model), maxTokens.getText(), temperature.getText(),
+                    jsonMode.isSelected());
             dialog.dispose();
         });
         cancel.addActionListener(e -> dialog.dispose());

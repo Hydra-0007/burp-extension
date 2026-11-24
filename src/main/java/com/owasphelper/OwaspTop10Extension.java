@@ -8,16 +8,19 @@ import burp.api.montoya.persistence.PersistedObject;
 import com.owasphelper.scan.Check;
 import com.owasphelper.scan.Checks;
 import com.owasphelper.scan.CommunityTrafficScanner;
+import com.owasphelper.scan.CheckToggle;
 import com.owasphelper.scan.OwaspPassiveScanCheck;
 import com.owasphelper.scan.ScanCheckRegistration;
 import com.owasphelper.scan.WebsiteScanner;
 import com.owasphelper.ai.AiSettings;
 import com.owasphelper.scan.checks.ActiveReflectedXssCheck;
+import com.owasphelper.settings.CheckSettings;
 import com.owasphelper.settings.EditionSetting;
 import com.owasphelper.store.FindingStore;
 import com.owasphelper.ui.AiContextMenu;
 import com.owasphelper.ui.DashboardTab;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -38,6 +41,7 @@ public class OwaspTop10Extension implements BurpExtension {
         List<Check> checks = Checks.all();
         EditionSetting edition = new EditionSetting(api.persistence().preferences());
         AiSettings aiSettings = new AiSettings(api.persistence().preferences());
+        CheckSettings checkSettings = new CheckSettings(api.persistence().preferences());
         BurpSuiteEdition burpEdition = burpEdition(api);
         boolean community = burpEdition == BurpSuiteEdition.COMMUNITY_EDITION;
         // Burp Community has no project files, and copies kept in its in-memory project would only use
@@ -52,13 +56,25 @@ public class OwaspTop10Extension implements BurpExtension {
         int restored = dashboard.restoreSavedFindings();
         api.userInterface().registerSuiteTab("OWASP Top 10", dashboard.getUiComponent());
 
-        OwaspPassiveScanCheck passiveCheck = new OwaspPassiveScanCheck(checks, dashboard, logging, edition);
+        OwaspPassiveScanCheck passiveCheck =
+                new OwaspPassiveScanCheck(checks, dashboard, logging, edition, checkSettings);
 
         // On-demand scanning from the dashboard buttons. "Scan captured traffic" works everywhere; the
         // crawl/active-audit button needs Burp's scanner, so it is offered in Burp Professional only.
         WebsiteScanner websiteScanner = new WebsiteScanner(api, passiveCheck, logging);
         api.extension().registerUnloadingHandler(websiteScanner::close);
         dashboard.enableScanning(websiteScanner, !community);
+
+        // Let the user turn individual checks on or off from the dashboard. The active check is offered
+        // only in Burp Professional, which has the scanner that runs it.
+        List<String> configurableChecks = new ArrayList<>();
+        for (Check c : checks) {
+            configurableChecks.add(c.id());
+        }
+        if (!community) {
+            configurableChecks.add(CheckToggle.ACTIVE_XSS_ID);
+        }
+        dashboard.enableCheckConfig(checkSettings, configurableChecks);
 
         // Right-click AI items in Proxy history, Repeater, Site map, and so on: read-only "Analyze request
         // with AI", and the active "Analyze & test ... (sends traffic)" which sends AI-built requests.
@@ -71,7 +87,8 @@ public class OwaspTop10Extension implements BurpExtension {
             scanner = "none in Burp Community, so the passive checks run on Proxy and Repeater traffic";
         } else {
             // Active check: only runs during an authorized Burp audit (it sends extra requests).
-            ActiveReflectedXssCheck activeCheck = new ActiveReflectedXssCheck(dashboard, logging, edition);
+            ActiveReflectedXssCheck activeCheck =
+                    new ActiveReflectedXssCheck(dashboard, logging, edition, checkSettings);
             // Never reference Burp's scanner interfaces here: see ScanCheckRegistration for why.
             scanner = ScanCheckRegistration.register(api, passiveCheck, activeCheck);
         }

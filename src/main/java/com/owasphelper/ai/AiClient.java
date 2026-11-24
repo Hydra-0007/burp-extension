@@ -55,6 +55,20 @@ public final class AiClient {
      * @throws AiException if the configuration is incomplete, the request fails, or the reply can't be read
      */
     public static String complete(Snapshot cfg, String systemMessage, String userMessage) throws AiException {
+        return complete(cfg, systemMessage, userMessage, false);
+    }
+
+    /**
+     * As {@link #complete(Snapshot, String, String)}, but asks the provider to return a strict JSON object
+     * (via {@code response_format}) when the user's settings allow it. Use for the tasks that parse the
+     * reply as JSON (review, discover, propose/evaluate tests); the free-text tasks use {@link #complete}.
+     */
+    public static String completeJson(Snapshot cfg, String systemMessage, String userMessage) throws AiException {
+        return complete(cfg, systemMessage, userMessage, true);
+    }
+
+    private static String complete(Snapshot cfg, String systemMessage, String userMessage, boolean jsonObject)
+            throws AiException {
         if (cfg == null || cfg.baseUrl().isBlank()) {
             throw new AiException("No AI endpoint is configured. Set one in AI \u25be \u2192 Settings...");
         }
@@ -62,7 +76,7 @@ public final class AiClient {
             throw new AiException("No AI model is configured. Set one in AI \u25be \u2192 Settings...");
         }
 
-        String body = requestBody(cfg, systemMessage, userMessage);
+        String body = requestBody(cfg, systemMessage, userMessage, jsonObject);
         HttpRequest.Builder request = HttpRequest.newBuilder(endpoint(cfg.baseUrl()))
                 .timeout(REQUEST_TIMEOUT)
                 .header("Content-Type", "application/json")
@@ -197,12 +211,26 @@ public final class AiClient {
     }
 
     static String requestBody(Snapshot cfg, String systemMessage, String userMessage) {
+        return requestBody(cfg, systemMessage, userMessage, false);
+    }
+
+    /**
+     * Builds the chat-completions request body. When {@code jsonObject} is set and the user hasn't turned
+     * strict JSON off, a {@code response_format: {"type":"json_object"}} field is added so the provider
+     * returns valid JSON instead of prose the reply parser has to dig through. Providers that don't know
+     * the field ignore it, and the JSON prompts still work; the toggle exists for the rare endpoint that
+     * rejects it.
+     */
+    static String requestBody(Snapshot cfg, String systemMessage, String userMessage, boolean jsonObject) {
         StringBuilder b = new StringBuilder(512);
         b.append("{\"model\":").append(Json.quote(cfg.model()));
         b.append(",\"messages\":[");
         b.append("{\"role\":\"system\",\"content\":").append(Json.quote(systemMessage)).append('}');
         b.append(",{\"role\":\"user\",\"content\":").append(Json.quote(userMessage)).append('}');
         b.append(']');
+        if (jsonObject && cfg.jsonMode()) {
+            b.append(",\"response_format\":{\"type\":\"json_object\"}");
+        }
         if (cfg.maxTokens() > 0) {
             b.append(isOpenAiApi(cfg.baseUrl()) ? ",\"max_completion_tokens\":" : ",\"max_tokens\":")
                     .append(cfg.maxTokens());

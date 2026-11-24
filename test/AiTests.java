@@ -34,10 +34,12 @@ public final class AiTests {
     public static void main(String[] args) throws Exception {
         jsonTests();
         parseFirstTests();
+        parseJsonArrayTests();
         redactorTests();
         redactorNameAndBodyTests();
         redactorBodyFormatTests();
         requestBodyTests();
+        jsonModeTests();
         settingsTests();
         requestShapeTests();
         testFindingTests();
@@ -96,6 +98,36 @@ public final class AiTests {
 
         check("plain array still parsed", Json.asArray(AiTasks.parseFirst("[1,2,3]", '[', ']')).size() == 3);
         check("no JSON present -> null", AiTasks.parseFirst("just prose, no json", '{', '}') == null);
+    }
+
+    // ---- AiTasks.parseJsonArray: object-wrapped vs bare array (strict-JSON mode shapes) ----
+
+    private static void parseJsonArrayTests() {
+        System.out.println("AiTasks.parseJsonArray");
+        check("object-wrapped array under the key",
+                AiTasks.parseJsonArray("{\"findings\":[{\"a\":1},{\"b\":2}]}", "findings").size() == 2);
+        check("bare array still works", AiTasks.parseJsonArray("[{\"a\":1}]", "findings").size() == 1);
+        check("array under a different key falls back",
+                AiTasks.parseJsonArray("{\"leads\":[{\"a\":1}]}", "findings").size() == 1);
+        check("no array present -> null", AiTasks.parseJsonArray("{\"x\":1}", "findings") == null);
+    }
+
+    // ---- AiClient JSON mode: response_format added only when a JSON task asks and the setting allows ----
+
+    private static void jsonModeTests() {
+        System.out.println("AiClient (JSON mode)");
+        AiSettings.Snapshot on = AiSettings.snapshotOf(AiProvider.OPENAI, "https://api.openai.com/v1",
+                "k", "m", "", "", true);
+        AiSettings.Snapshot off = AiSettings.snapshotOf(AiProvider.OPENAI, "https://api.openai.com/v1",
+                "k", "m", "", "", false);
+
+        check("json task + setting on adds response_format",
+                AiClient.requestBody(on, "sys json", "usr", true)
+                        .contains("\"response_format\":{\"type\":\"json_object\"}"));
+        check("json task + setting off omits response_format",
+                !AiClient.requestBody(off, "sys", "usr", true).contains("response_format"));
+        check("free-text task never adds response_format",
+                !AiClient.requestBody(on, "sys", "usr", false).contains("response_format"));
     }
 
     // ---- redaction: content-type-aware bodies and extra secret names/shapes ----
@@ -421,6 +453,14 @@ public final class AiTests {
             responseBody = reply("{\"verdict\":\"not a false positive\",\"reason\":\"r\"}");
             check("review 'not a false positive' -> real",
                     reviewVerdict(base, dummy) == AiTasks.Verdict.LIKELY_REAL);
+
+            // 12. Strict-JSON mode shapes: object-wrapped arrays parse through the client end to end.
+            responseBody = reply("{\"probes\":[{\"purpose\":\"p\",\"request\":\"GET / HTTP/1.1\\nHost: a\"}]}");
+            check("proposeTests parses object-wrapped probes",
+                    AiTasks.proposeTests(snapshot(base, "k"), null, 5).size() == 1);
+            responseBody = reply("{\"findings\":[{\"issue\":\"X\",\"severity\":\"low\"}]}");
+            check("discover parses object-wrapped findings",
+                    AiTasks.discover(snapshot(base, "k"), null).size() == 1);
         } finally {
             server.stop(0);
         }

@@ -16,6 +16,7 @@ import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
 import com.owasphelper.model.OwaspCategory;
 import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
+import com.owasphelper.scan.CheckToggle;
 import com.owasphelper.scan.FindingListener;
 import com.owasphelper.util.Html;
 
@@ -48,11 +49,21 @@ public final class ActiveReflectedXssCheck {
     private final FindingListener listener;
     private final Logging logging;
     private final Supplier<OwaspEdition> edition;
+    private final CheckToggle toggle;
 
     public ActiveReflectedXssCheck(FindingListener listener, Logging logging, Supplier<OwaspEdition> edition) {
+        this(listener, logging, edition, null);
+    }
+
+    /**
+     * @param toggle lets the user disable this check at runtime, or null to always run it (test harness)
+     */
+    public ActiveReflectedXssCheck(FindingListener listener, Logging logging, Supplier<OwaspEdition> edition,
+                                   CheckToggle toggle) {
         this.listener = listener;
         this.logging = logging;
         this.edition = edition;
+        this.toggle = toggle;
     }
 
     public String checkName() {
@@ -61,6 +72,9 @@ public final class ActiveReflectedXssCheck {
 
     public AuditResult doCheck(HttpRequestResponse baseRequestResponse, AuditInsertionPoint insertionPoint, Http http) {
         List<AuditIssue> issues = new ArrayList<>();
+        if (toggle != null && !toggle.isEnabled(CheckToggle.ACTIVE_XSS_ID)) {
+            return auditResult(issues); // the user turned the active check off
+        }
         try {
             String canary = "owz" + randomMarker();
             // The canary is immediately followed by characters that must be encoded to be safe.
