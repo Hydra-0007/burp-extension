@@ -80,11 +80,13 @@ public final class ActiveReflectedXssCheck {
             }
 
             boolean htmlResponse = isHtml(checkRr.response().headers());
-            // A raw '<' after the canary is only exploitable in a context where it can start markup. A raw
-            // '<' inside a quoted attribute value (with the quotes encoded) cannot, so require the reflection
-            // to be in HTML text context, or in a tag where a quote also survived to break out. This avoids
-            // reporting High/Firm XSS for a '<' that the browser treats as literal text.
-            boolean exploitable = htmlResponse && isExploitableAngleBracket(body, canary);
+            // Whether the reflection can actually break out depends on where it lands. In HTML text a raw
+            // '<' can start a tag; inside a quoted attribute value it is the matching quote that must survive
+            // to break out, not the '<'. Decode which of the payload's dangerous characters came back
+            // unencoded and judge them against the reflection's context, so a '<' the browser treats as
+            // literal text (quotes encoded) is not reported as High/Firm XSS, and a surviving quote that does
+            // break out is not missed.
+            boolean exploitable = htmlResponse && isExploitableReflection(body, canary);
 
             if (exploitable) {
                 String url = baseRequestResponse.request().url();
@@ -93,9 +95,10 @@ public final class ActiveReflectedXssCheck {
                 // the dashboard keep a second vulnerable parameter instead of merging it into the first.
                 String issueName = ISSUE_NAME + ": " + pointName;
                 String detail = "<p>Input placed into the <code>" + Html.escape(pointName)
-                        + "</code> insertion point was reflected in the HTML response with the <code>&lt;</code> "
-                        + "character left unencoded, indicating a reflected cross-site scripting (XSS) "
-                        + "vulnerability.</p>"
+                        + "</code> insertion point was reflected in the HTML response with a dangerous "
+                        + "character (<code>&lt;</code>, <code>&quot;</code> or <code>'</code>) left unencoded, "
+                        + "so it breaks out of its surrounding context. This indicates a reflected cross-site "
+                        + "scripting (XSS) vulnerability.</p>"
                         + "<p>A unique benign marker was injected (<code>" + Html.escape(payload)
                         + "</code>); no script was executed by this check. Confirm the injection context and build a "
                         + "proof-of-concept manually.</p>";
@@ -167,46 +170,138 @@ public final class ActiveReflectedXssCheck {
         }
     }
 
+    /** Where a reflection sits in the HTML, which decides which characters let it break out. */
+    private enum Context { TEXT, DOUBLE_QUOTED_ATTR, SINGLE_QUOTED_ATTR, UNQUOTED_TAG }
+
+    /** Which of the payload's dangerous characters came back unencoded, just after the canary. */
+    private static final class Reflected {
+        boolean rawLt;
+        boolean rawQuot;
+        boolean rawApos;
+        boolean rawGt;
+    }
+
     /**
-     * True if the canary is followed by a raw {@code <} that could actually start markup. In HTML text
-     * context a raw {@code <} can open a tag (for example {@code <script>}). Inside a tag it can only be
-     * abused if a quote also survived to break out of the attribute value, so a {@code <} whose
-     * surrounding quotes were encoded is treated as non-exploitable.
+     * True if any reflection of the canary is in a context where a surviving payload character actually
+     * breaks out, so the browser would treat the injection as markup rather than literal text:
+     * <ul>
+     *   <li>HTML text: a raw {@code <} can start a new tag;</li>
+     *   <li>double-quoted attribute: a raw {@code "} closes the value and breaks out;</li>
+     *   <li>single-quoted attribute: a raw {@code '} closes the value and breaks out;</li>
+     *   <li>unquoted attribute / tag body: a raw {@code >} or {@code <} escapes the tag.</li>
+     * </ul>
      */
-    private static boolean isExploitableAngleBracket(String body, String canary) {
+    private static boolean isExploitableReflection(String body, String canary) {
         int from = 0;
         while (true) {
             int marker = body.indexOf(canary, from);
             if (marker < 0) {
                 return false;
             }
-            int afterCanary = marker + canary.length();
-            if (afterCanary < body.length() && body.charAt(afterCanary) == '<') {
-                if (inTextContext(body, marker)) {
-                    return true; // raw '<' in text can start a tag
-                }
-                int afterBracket = afterCanary + 1;
-                if (afterBracket < body.length()
-                        && (body.charAt(afterBracket) == '"' || body.charAt(afterBracket) == '\'')) {
-                    return true; // inside a tag, but a quote survived too -> attribute break-out
-                }
+            Reflected reflected = readReflectedSuffix(body, marker + canary.length());
+            if (isExploitable(classifyContext(body, marker), reflected)) {
+                return true;
             }
             from = marker + 1;
         }
     }
 
-    /** Whether the reflection at {@code idx} sits in HTML text (not inside an open tag). */
-    private static boolean inTextContext(String body, int idx) {
+    private static boolean isExploitable(Context context, Reflected r) {
+        switch (context) {
+            case TEXT:
+                return r.rawLt;              // a raw '<' can open a tag
+            case DOUBLE_QUOTED_ATTR:
+                return r.rawQuot;            // only a raw '"' closes a "-delimited value
+            case SINGLE_QUOTED_ATTR:
+                return r.rawApos;            // only a raw ''' closes a '-delimited value
+            case UNQUOTED_TAG:
+                return r.rawGt || r.rawLt;   // a raw '>' (or '<') escapes an unquoted attribute / tag body
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Reads the reflected payload immediately after the canary and records which of {@code < " ' >}
+     * (the injected suffix, in that order) came back raw rather than HTML-encoded. Common entity forms of
+     * each character are recognised so an encoded reflection is not mistaken for a raw one.
+     */
+    private static Reflected readReflectedSuffix(String body, int start) {
+        Reflected r = new Reflected();
+        boolean[] raw = {false};
+        int i = start;
+        i = consume(body, i, '<', new String[]{"&lt;", "&#60;", "&#x3c;"}, raw);
+        r.rawLt = raw[0];
+        i = consume(body, i, '"', new String[]{"&quot;", "&#34;", "&#x22;"}, raw);
+        r.rawQuot = raw[0];
+        i = consume(body, i, '\'', new String[]{"&#39;", "&apos;", "&#x27;"}, raw);
+        r.rawApos = raw[0];
+        consume(body, i, '>', new String[]{"&gt;", "&#62;", "&#x3e;"}, raw);
+        r.rawGt = raw[0];
+        return r;
+    }
+
+    /**
+     * Consumes the expected character at {@code i}, whether raw or in one of {@code entities}, and reports
+     * through {@code raw[0]} whether it was raw. Returns the index after what was consumed; if neither form
+     * is present (the character was stripped or substituted) the index is returned unchanged.
+     */
+    private static int consume(String body, int i, char expected, String[] entities, boolean[] raw) {
+        raw[0] = false;
+        if (i < 0 || i >= body.length()) {
+            return i;
+        }
+        if (body.charAt(i) == expected) {
+            raw[0] = true;
+            return i + 1;
+        }
+        for (String entity : entities) {
+            if (body.regionMatches(true, i, entity, 0, entity.length())) {
+                return i + entity.length();
+            }
+        }
+        return i;
+    }
+
+    /**
+     * Classifies where the reflection at {@code idx} sits: HTML text, or inside a tag and, if so, whether
+     * the enclosing attribute value is double-quoted, single-quoted, or unquoted. Found by locating the
+     * enclosing {@code <} (a {@code >} first means text) and replaying the attribute-quote state up to the
+     * reflection.
+     */
+    private static Context classifyContext(String body, int idx) {
+        int tagStart = -1;
         for (int i = idx - 1; i >= 0; i--) {
             char c = body.charAt(i);
             if (c == '>') {
-                return true; // the last tag already closed
+                return Context.TEXT;        // the previous tag already closed
             }
             if (c == '<') {
-                return false; // we are inside an open tag
+                tagStart = i;
+                break;
             }
         }
-        return true; // nothing before it: treat as text
+        if (tagStart < 0) {
+            return Context.TEXT;            // nothing opened a tag before the reflection
+        }
+        char quote = 0;
+        for (int i = tagStart + 1; i < idx; i++) {
+            char c = body.charAt(i);
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;              // attribute value closed
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;                  // attribute value opened
+            }
+        }
+        if (quote == '"') {
+            return Context.DOUBLE_QUOTED_ATTR;
+        }
+        if (quote == '\'') {
+            return Context.SINGLE_QUOTED_ATTR;
+        }
+        return Context.UNQUOTED_TAG;
     }
 
     private static boolean isHtml(List<HttpHeader> headers) {

@@ -17,6 +17,8 @@ import java.util.Locale;
 public final class CheckContext {
 
     private static final int BODY_SCAN_CAP = 1_000_000;
+    /** Cap on the request/response text scanned for markers, so a huge message can't tie up a check thread. */
+    private static final int MESSAGE_SCAN_CAP = 2_000_000;
 
     public final HttpRequestResponse rr;
     public final HttpRequest request;
@@ -62,13 +64,18 @@ public final class CheckContext {
         this.isHtml = contentType.contains("text/html") || contentType.contains("application/xhtml");
         this.isJavaScript = contentType.contains("javascript") || contentType.contains("ecmascript");
 
-        this.responseString = response != null ? response.toString() : "";
-        this.requestString = request != null ? request.toString() : "";
+        this.responseString = cap(response != null ? response.toString() : "", MESSAGE_SCAN_CAP);
+        this.requestString = cap(request != null ? request.toString() : "", MESSAGE_SCAN_CAP);
 
         String b = response != null ? response.bodyToString() : "";
-        this.body = b == null ? "" : b;
-        String capped = this.body.length() > BODY_SCAN_CAP ? this.body.substring(0, BODY_SCAN_CAP) : this.body;
-        this.bodyLower = capped.toLowerCase(Locale.ROOT);
+        // Cap the body too (not just its lower-cased copy), so regex checks that scan ctx.body are bounded
+        // on a very large download rather than running over the whole response.
+        this.body = cap(b == null ? "" : b, BODY_SCAN_CAP);
+        this.bodyLower = this.body.toLowerCase(Locale.ROOT);
+    }
+
+    private static String cap(String s, int max) {
+        return s.length() > max ? s.substring(0, max) : s;
     }
 
     public static CheckContext build(HttpRequestResponse rr) {

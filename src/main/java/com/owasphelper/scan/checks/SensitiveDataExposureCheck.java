@@ -35,7 +35,7 @@ public final class SensitiveDataExposureCheck implements Check {
     }
 
     private static final List<Secret> SECRETS = List.of(
-            new Secret(Pattern.compile("-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"),
+            new Secret(Pattern.compile("-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"),
                     "private key block", AuditIssueSeverity.HIGH, false),
             new Secret(Pattern.compile("\\bAKIA[0-9A-Z]{16}\\b"),
                     "AWS access key ID", AuditIssueSeverity.HIGH, true),

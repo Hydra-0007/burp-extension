@@ -38,12 +38,20 @@ final class Redactor {
      * and {@code X-CSRF-Token} both yield a {@code token} token).
      */
     private static final String[] SENSITIVE_ROOT_PREFIXES = {
-            "password", "passwd", "passphrase", "secret", "token", "apikey", "credential",
+            "password", "passwd", "passphrase", "passcode", "secret", "token", "apikey", "credential",
             "privatekey", "accesskey", "clientsecret", "csrf", "xsrf", "authorization",
-            "session", "sessid", "jsessionid", "phpsessid", "bearer"};
+            "session", "sessid", "jsessionid", "phpsessid", "bearer", "signature", "signing"};
 
     private static final String[] SENSITIVE_EXACT_TOKENS = {
-            "auth", "pwd", "pass", "sid", "otp", "totp", "mfa"};
+            "auth", "pwd", "pass", "sid", "otp", "totp", "mfa", "pin"};
+
+    /**
+     * Whole parameter/field/header names that are sensitive but whose single token is too generic to add to
+     * the prefix or exact-token lists (where it would over-redact). Matched against the full lower-cased
+     * name only, so an OAuth {@code code} is redacted while {@code country_code} or {@code promo_code} is
+     * left intact.
+     */
+    private static final String[] SENSITIVE_EXACT_NAMES = {"code"};
 
     /**
      * Compounds whose parts are separate tokens, so they only match once the tokens are joined, for example
@@ -65,8 +73,9 @@ final class Redactor {
     private static final Pattern REQUEST_LINE = Pattern.compile("^[A-Z]+ \\S+ HTTP/\\d");
 
     private static final Pattern[] SECRETS = {
-            Pattern.compile("-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----[\\s\\S]*?"
-                    + "-----END (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"),
+            // Any "-----BEGIN ... PRIVATE KEY-----" block, including ENCRYPTED and other labels.
+            Pattern.compile("-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\\s\\S]*?"
+                    + "-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----"),
             Pattern.compile("(?i)bearer\\s+[A-Za-z0-9._\\-]{8,}"),
             Pattern.compile("\\bAKIA[0-9A-Z]{16}\\b"),
             Pattern.compile("\\bAIza[0-9A-Za-z_\\-]{35}\\b"),
@@ -171,12 +180,102 @@ final class Redactor {
         if (contentType.contains("x-www-form-urlencoded")) {
             return head + redactFormBody(body);
         }
+        if (contentType.contains("multipart/form-data")) {
+            return head + redactMultipartBody(body);
+        }
         if (contentType.contains("json") || looksLikeJson(body)) {
             return head + redactJsonFields(body);
         }
-        // HTML, plain text, XML, binary and so on: leave the body structure alone. Secret *shapes* (private
+        if (contentType.contains("xml") || looksLikeXml(body)) {
+            return head + redactXmlFields(body);
+        }
+        // HTML, plain text, binary and so on: leave the body structure alone. Secret *shapes* (private
         // keys, bearer tokens, API keys, JWTs) are still removed by redactSecrets over the whole message.
         return message;
+    }
+
+    /** True if the body's first non-whitespace character opens an XML/HTML tag. */
+    private static boolean looksLikeXml(String body) {
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (!Character.isWhitespace(c)) {
+                return c == '<';
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Redacts the value of each multipart part whose {@code Content-Disposition} name is sensitive. A
+     * boundary line (starting with {@code --}) begins a new part's headers; a blank line ends them and the
+     * part body follows until the next boundary.
+     */
+    private static String redactMultipartBody(String body) {
+        String[] lines = body.split("\n", -1);
+        StringBuilder out = new StringBuilder(body.length());
+        boolean inPartHeaders = false;
+        boolean redactThisPart = false;
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            boolean cr = line.endsWith("\r");
+            String bare = cr ? line.substring(0, line.length() - 1) : line;
+            if (bare.startsWith("--")) {
+                inPartHeaders = true;      // boundary: a new part's headers follow
+                redactThisPart = false;
+            } else if (inPartHeaders) {
+                if (bare.isEmpty()) {
+                    inPartHeaders = false; // blank line: the part body follows
+                } else {
+                    int colon = bare.indexOf(':');
+                    if (colon > 0 && bare.substring(0, colon).trim().equalsIgnoreCase("content-disposition")) {
+                        String partName = multipartName(bare);
+                        if (partName != null && isSensitiveName(partName)) {
+                            redactThisPart = true;
+                        }
+                    }
+                }
+            } else if (redactThisPart && !bare.isEmpty()) {
+                line = REDACTED + (cr ? "\r" : "");
+            }
+            out.append(line);
+            if (i < lines.length - 1) {
+                out.append('\n');
+            }
+        }
+        return out.toString();
+    }
+
+    private static final Pattern MULTIPART_NAME =
+            Pattern.compile("name\\s*=\\s*\"([^\"]*)\"", Pattern.CASE_INSENSITIVE);
+
+    private static String multipartName(String dispositionLine) {
+        Matcher m = MULTIPART_NAME.matcher(dispositionLine);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static final Pattern XML_ELEMENT =
+            Pattern.compile("<([A-Za-z_][\\w.\\-]*)>([^<]*)</\\1>");
+
+    /** Redacts the text content of any XML element whose (local) tag name is sensitive. */
+    private static String redactXmlFields(String body) {
+        Matcher m = XML_ELEMENT.matcher(body);
+        StringBuilder sb = new StringBuilder(body.length());
+        while (m.find()) {
+            String tag = m.group(1);
+            if (!m.group(2).isEmpty() && isSensitiveName(localName(tag))) {
+                m.appendReplacement(sb, Matcher.quoteReplacement("<" + tag + ">" + REDACTED + "</" + tag + ">"));
+            } else {
+                m.appendReplacement(sb, Matcher.quoteReplacement(m.group()));
+            }
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    /** Strips an XML namespace prefix, e.g. {@code ns:password} -> {@code password}. */
+    private static String localName(String tag) {
+        int colon = tag.indexOf(':');
+        return colon >= 0 ? tag.substring(colon + 1) : tag;
     }
 
     /** The lower-cased {@code Content-Type} value from the header block, or "" if there is none. */
@@ -251,6 +350,11 @@ final class Redactor {
             return false;
         }
         for (String exact : SENSITIVE_HEADER_EXACT) {
+            if (name.equals(exact)) {
+                return true;
+            }
+        }
+        for (String exact : SENSITIVE_EXACT_NAMES) {
             if (name.equals(exact)) {
                 return true;
             }

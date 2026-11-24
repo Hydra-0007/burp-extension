@@ -113,13 +113,57 @@ public final class CookieSecurityCheck implements Check {
     }
 
     private static boolean looksLikeSession(String name) {
-        String n = name.toLowerCase(Locale.ROOT);
-        return n.contains("sess") || n.contains("sid") || n.contains("auth")
-                || n.contains("token") || n.contains("jwt");
+        for (String token : tokenize(name)) {
+            switch (token) {
+                case "sid":
+                case "ssid":
+                case "sessid":
+                case "sess":
+                case "auth":
+                case "jwt":
+                case "token":
+                    return true;
+                default:
+                    if (token.startsWith("session") || token.startsWith("jsession")
+                            || token.startsWith("phpsessid") || token.startsWith("authtoken")
+                            || token.startsWith("accesstoken")) {
+                        return true;
+                    }
+            }
+        }
+        return false;
     }
 
     private static boolean isCsrfTokenCookie(String name) {
-        String n = name.toLowerCase(Locale.ROOT);
-        return n.contains("csrf") || n.contains("xsrf");
+        for (String token : tokenize(name)) {
+            if (token.contains("csrf") || token.contains("xsrf")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Splits a cookie name into lower-case tokens on non-alphanumerics and camelCase boundaries, so
+     * {@code sessionId} and {@code X-Auth-Token} yield session tokens while {@code inside_banner} (which
+     * merely contains "sid") and {@code author_pref} (which contains "auth") do not.
+     */
+    private static List<String> tokenize(String name) {
+        StringBuilder spaced = new StringBuilder(name.length() + 8);
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (i > 0 && Character.isUpperCase(c)
+                    && (Character.isLowerCase(name.charAt(i - 1)) || Character.isDigit(name.charAt(i - 1)))) {
+                spaced.append(' ');
+            }
+            spaced.append(c);
+        }
+        List<String> tokens = new ArrayList<>();
+        for (String t : spaced.toString().toLowerCase(Locale.ROOT).split("[^a-z0-9]+")) {
+            if (!t.isEmpty()) {
+                tokens.add(t);
+            }
+        }
+        return tokens;
     }
 }

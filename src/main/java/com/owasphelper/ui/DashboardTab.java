@@ -1137,6 +1137,7 @@ public final class DashboardTab implements FindingListener {
         SwingWorker<Void, Void> reviewWorker = new SwingWorker<>() {
             final int[] counts = new int[AiTasks.Verdict.values().length];
             int errors;
+            int reviewed;
 
             @Override
             protected Void doInBackground() {
@@ -1149,9 +1150,13 @@ public final class DashboardTab implements FindingListener {
                     try {
                         review = AiTasks.review(cfg, row.finding, labels, row.host, row.url, evidence(row));
                     } catch (AiException | RuntimeException ex) {
+                        if (isCancelled() || Thread.currentThread().isInterrupted()) {
+                            break; // cancelled mid-request: don't count it as an error or mark the row
+                        }
                         errors++;
                     }
                     done++;
+                    reviewed = done;
                     if (review != null) {
                         counts[review.verdict().ordinal()]++;
                     }
@@ -1179,15 +1184,17 @@ public final class DashboardTab implements FindingListener {
                 aiTaskRunning.set(false);
                 finishAiTask();
                 final int errs = errors;
+                final int reviewedCount = reviewed;
                 final boolean cancelled = isCancelled();
                 SwingUtilities.invokeLater(() -> {
-                    renderReviewSummary(rows, cfg, counts, errs);
+                    renderReviewSummary(rows, reviewedCount, cfg, counts, errs);
                     setScanStatus("AI review " + (cancelled ? "cancelled" : "complete") + ": "
-                            + cap + " finding" + (cap == 1 ? "" : "s") + " reviewed"
+                            + reviewedCount + " of " + cap + " finding" + (cap == 1 ? "" : "s") + " reviewed"
                             + (errs > 0 ? " (" + errs + " failed)" : "") + ".");
                 });
                 logActivity("AI review " + (cancelled ? "cancelled" : "finished")
-                        + ": likely real " + counts[AiTasks.Verdict.LIKELY_REAL.ordinal()]
+                        + ": reviewed " + reviewedCount + " of " + cap
+                        + ", likely real " + counts[AiTasks.Verdict.LIKELY_REAL.ordinal()]
                         + ", false positive " + counts[AiTasks.Verdict.LIKELY_FALSE_POSITIVE.ordinal()]
                         + ", uncertain " + counts[AiTasks.Verdict.UNCERTAIN.ordinal()]
                         + (errs > 0 ? ", failed " + errs : "") + ".");
@@ -1197,10 +1204,11 @@ public final class DashboardTab implements FindingListener {
         reviewWorker.execute();
     }
 
-    private void renderReviewSummary(List<Row> rows, AiSettings.Snapshot cfg, int[] counts, int errors) {
+    private void renderReviewSummary(List<Row> rows, int reviewed, AiSettings.Snapshot cfg, int[] counts,
+                                     int errors) {
         StringBuilder html = new StringBuilder();
-        html.append("<h2>AI review of ").append(rows.size()).append(" finding")
-                .append(rows.size() == 1 ? "" : "s").append("</h2><p>");
+        html.append("<h2>AI review of ").append(reviewed).append(" finding")
+                .append(reviewed == 1 ? "" : "s").append("</h2><p>");
         html.append("<b>").append(AiTasks.Verdict.LIKELY_REAL.label()).append(":</b> ")
                 .append(counts[AiTasks.Verdict.LIKELY_REAL.ordinal()]).append(" &nbsp; <b>")
                 .append(AiTasks.Verdict.LIKELY_FALSE_POSITIVE.label()).append(":</b> ")
@@ -1339,6 +1347,11 @@ public final class DashboardTab implements FindingListener {
                     "AI analyze & test", JOptionPane.WARNING_MESSAGE);
             return;
         }
+        // Bound the run: the menu promises only the "first N", and each base request costs at least one AI
+        // call, so cap the bases the same way read-only analysis does.
+        if (inScope.size() > AI_DISCOVER_LIMIT) {
+            inScope = new ArrayList<>(inScope.subList(0, AI_DISCOVER_LIMIT));
+        }
         if (!aiTaskRunning.compareAndSet(false, true)) {
             JOptionPane.showMessageDialog(dialogParent(), "An AI task is already running. Wait for it to finish.",
                     "AI analyze & test", JOptionPane.INFORMATION_MESSAGE);
@@ -1348,7 +1361,8 @@ public final class DashboardTab implements FindingListener {
         // Ask every run: how many requests may be sent (default 3, editable), and whether destructive
         // methods are allowed. The spinner lets the number be changed each time.
         JSpinner maxField = new JSpinner(new SpinnerNumberModel(3, 1, 50, 1));
-        JCheckBox allowDestructive = new JCheckBox("Allow destructive methods (DELETE, PUT, PATCH)", false);
+        JCheckBox allowDestructive = new JCheckBox(
+                "Allow non-GET/POST methods (PUT, DELETE, PATCH, and other state-changing verbs)", false);
         Set<String> hosts = new LinkedHashSet<>();
         for (HttpRequestResponse rr : inScope) {
             String h = hostOf(rr);
@@ -1480,12 +1494,17 @@ public final class DashboardTab implements FindingListener {
             // well-formed (CRLF, terminated headers) so it doesn't hang the way the Repeater send did.
             String raw = AiTasks.ensureRequestWellFormed(AiTasks.restoreRedactedHeaders(probe.rawRequest(), base));
             HttpRequest request = HttpRequest.httpRequest(base.httpService(), raw);
+            // The AI only ever saw redacted evidence, so a restored request's body can differ in length
+            // from whatever Content-Length the AI copied from the original (for example when a password it
+            // could not see stays "[redacted]"). Resync Content-Length to the real body, or the server reads
+            // too many or too few bytes and the request hangs.
+            request = withSyncedContentLength(request);
             String url = request.url();
             if (url == null || !isInScope(url)) {
                 logActivity("AI test skipped (out of scope): " + probe.purpose());
                 return null;
             }
-            if (!destructiveOk && isDestructiveMethod(request.method())) {
+            if (!destructiveOk && !isSafeMethodByDefault(request.method())) {
                 logActivity("AI test skipped (blocked " + request.method() + " method): " + probe.purpose());
                 return null;
             }
@@ -1497,17 +1516,38 @@ public final class DashboardTab implements FindingListener {
         }
     }
 
-    /** Methods blocked by default because they tend to change or destroy state. */
-    private static boolean isDestructiveMethod(String method) {
+    /**
+     * Returns the request with {@code Content-Length} recomputed from its body, so a probe whose body the
+     * AI changed (or could not un-redact) is sent with a matching length. Only touches a request that
+     * carries a body or already declares a {@code Content-Length}, so a plain GET is left untouched.
+     */
+    private static HttpRequest withSyncedContentLength(HttpRequest request) {
+        try {
+            boolean hasBody = request.body() != null && request.body().length() > 0;
+            if (hasBody || request.hasHeader("Content-Length")) {
+                return request.withBody(request.body());
+            }
+        } catch (RuntimeException e) {
+            // couldn't inspect or rebuild the request: send it as-is
+        }
+        return request;
+    }
+
+    /**
+     * Methods allowed without the "destructive methods" opt-in. An allow-list, not a block-list, so unusual
+     * or WebDAV methods (PUT, DELETE, PATCH, MOVE, PROPPATCH, ...) are all blocked by default, not just the
+     * three named in the dialog. GET/HEAD/OPTIONS are safe; POST is included because it is how most forms
+     * (login, search) are tested, and the whole run is already scope-gated and confirmed.
+     */
+    private static boolean isSafeMethodByDefault(String method) {
         if (method == null) {
             return false;
         }
         switch (method.toUpperCase(Locale.ROOT)) {
-            case "DELETE":
-            case "PUT":
-            case "PATCH":
-            case "TRACE":
-            case "CONNECT":
+            case "GET":
+            case "HEAD":
+            case "OPTIONS":
+            case "POST":
                 return true;
             default:
                 return false;
