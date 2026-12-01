@@ -40,6 +40,7 @@ public final class AiTests {
         redactorBodyFormatTests();
         requestBodyTests();
         jsonModeTests();
+        chatTests();
         settingsTests();
         requestShapeTests();
         testFindingTests();
@@ -128,6 +129,61 @@ public final class AiTests {
                 !AiClient.requestBody(off, "sys", "usr", true).contains("response_format"));
         check("free-text task never adds response_format",
                 !AiClient.requestBody(on, "sys", "usr", false).contains("response_format"));
+    }
+
+    // ---- AiClient.chat + ChatSession: multi-turn body, role wire, and history trimming ----
+
+    private static void chatTests() {
+        System.out.println("AiClient.chat / ChatSession");
+        AiSettings.Snapshot cfg = AiSettings.snapshotOf(AiProvider.OLLAMA, "http://localhost:11434/v1",
+                "", "qwen2.5-coder:7b", "", "", true);
+
+        // The messages-based body equals the legacy two-message body, so the single-prompt tasks are unchanged.
+        List<ChatMessage> two = List.of(ChatMessage.system("s"), ChatMessage.user("u"));
+        check("messages body equals legacy two-message body",
+                AiClient.requestBody(cfg, two, false).equals(AiClient.requestBody(cfg, "s", "u", false)));
+        // Chat replies are free text, so chat never asks for strict JSON.
+        check("chat body has no response_format", !AiClient.requestBody(cfg, two, false).contains("response_format"));
+        check("assistant role goes out on the wire",
+                AiClient.requestBody(cfg, List.of(ChatMessage.assistant("hi")), false)
+                        .contains("\"role\":\"assistant\""));
+
+        // Trimming keeps the first turn (which carries the evidence context) and the last (the new question).
+        ChatSession s = new ChatSession();
+        s.addUser("FIRST");
+        for (int i = 1; i <= 40; i++) {
+            s.addAssistant("a-filler-" + i);
+            s.addUser("q-filler-" + i);
+        }
+        s.addUser("LAST");
+        List<ChatMessage> built = s.buildMessages("CONTEXT-BLOCK", 50);
+        check("first sent message is the system prompt", built.get(0).role() == ChatMessage.Role.SYSTEM);
+        check("context and first question attach to the first user turn",
+                built.get(1).role() == ChatMessage.Role.USER
+                        && built.get(1).text().contains("CONTEXT-BLOCK")
+                        && built.get(1).text().contains("FIRST"));
+        check("last sent message is the newest question",
+                built.get(built.size() - 1).text().equals("LAST"));
+        check("a tiny budget drops middle turns", built.size() < s.turns().size());
+
+        // An empty conversation sends only the system rules.
+        check("empty session sends only the system message",
+                new ChatSession().buildMessages("CTX", 1000).size() == 1);
+
+        // restoreTurns keeps user/assistant turns in order and drops any stored system turn.
+        ChatSession r = new ChatSession();
+        r.restoreTurns(List.of(ChatMessage.system("sys"), ChatMessage.user("u1"), ChatMessage.assistant("a1")));
+        check("restoreTurns keeps the two non-system turns", r.turns().size() == 2);
+        check("restoreTurns drops the system turn", r.turns().get(0).role() == ChatMessage.Role.USER);
+
+        // The reply helpers: extract a raw request from a fenced block, and never emit a raw <img> tag.
+        String reply = "Try this:\n```http\nGET /x HTTP/1.1\nHost: e\n```\ndone";
+        check("extractRequest pulls the fenced HTTP request",
+                "GET /x HTTP/1.1\nHost: e".equals(com.owasphelper.ui.ChatPanel.extractRequest(reply)));
+        check("extractRequest returns null without a request",
+                com.owasphelper.ui.ChatPanel.extractRequest("no request here") == null);
+        check("toHtml escapes angle brackets",
+                !com.owasphelper.ui.ChatPanel.toHtml("<img src=x>").contains("<img"));
     }
 
     // ---- redaction: content-type-aware bodies and extra secret names/shapes ----

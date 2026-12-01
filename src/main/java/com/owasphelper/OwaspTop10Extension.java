@@ -118,6 +118,9 @@ public class OwaspTop10Extension implements BurpExtension {
                 : ", and 'Crawl & scan site' runs Burp's crawler and active audit."));
         logging.logToOutput("Right-click a request anywhere in Burp (Proxy history, Repeater, Site map) and "
                 + "choose 'Analyze request with AI' to check a specific request with your AI provider.");
+        logging.logToOutput("AI Chat: select a finding in the 'OWASP Top 10' tab and open the 'AI Chat' detail tab "
+                + "to discuss it, its request and its response with your AI provider. Conversations are saved in "
+                + "the Burp project" + (community ? " (not in Burp Community, which has no project storage)." : "."));
         logging.logToOutput("Passive checks: " + checks.size());
         for (Check c : checks) {
             logging.logToOutput("  - " + c.id());

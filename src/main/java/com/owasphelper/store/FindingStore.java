@@ -4,9 +4,11 @@ import burp.api.montoya.core.Marker;
 import burp.api.montoya.core.Range;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.logging.Logging;
+import burp.api.montoya.persistence.PersistedList;
 import burp.api.montoya.persistence.PersistedObject;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
+import com.owasphelper.ai.ChatMessage;
 import com.owasphelper.model.OwaspCategory;
 import com.owasphelper.model.OwaspFinding;
 
@@ -42,6 +44,8 @@ public final class FindingStore {
 
     static final String FINDING_PREFIX = "finding-";
     static final String EVIDENCE_PREFIX = "evidence-";
+    /** One per finding row: the saved AI Chat conversation for that finding, keyed by the same id. */
+    static final String CHAT_PREFIX = "chat-";
     /** Bump when the saved fields change incompatibly. Findings saved by a newer version are skipped, not deleted. */
     static final int FORMAT = 1;
     private static final long CLOSE_TIMEOUT_SECONDS = 15;
@@ -59,6 +63,8 @@ public final class FindingStore {
     private static final String K_ENDPOINT_SPECIFIC = "endpointSpecific";
     private static final String K_REQUEST_MARKERS = "requestMarkers";
     private static final String K_RESPONSE_MARKERS = "responseMarkers";
+    private static final String K_CHAT_ROLES = "chatRoles";
+    private static final String K_CHAT_TEXTS = "chatTexts";
 
     private final PersistedObject data;
     private final Logging logging;
@@ -131,6 +137,44 @@ public final class FindingStore {
         return found;
     }
 
+    /**
+     * The AI Chat conversation saved with a finding, oldest turn first, or an empty list. Reads the project
+     * on the calling thread, so call it off the Swing thread. A chat saved by a newer version of the
+     * extension, or one that can't be read, comes back empty and is left in the project.
+     */
+    public List<ChatMessage> loadChat(String id) {
+        List<ChatMessage> turns = new ArrayList<>();
+        if (data == null || id == null) {
+            return turns;
+        }
+        try {
+            if (!data.childObjectKeys().contains(CHAT_PREFIX + id)) {
+                return turns;
+            }
+            PersistedObject c = data.getChildObject(CHAT_PREFIX + id);
+            if (c == null) {
+                return turns;
+            }
+            Integer format = c.getInteger(K_FORMAT);
+            if (format == null || format > FORMAT) {
+                return turns;
+            }
+            List<String> roles = c.getStringList(K_CHAT_ROLES);
+            List<String> texts = c.getStringList(K_CHAT_TEXTS);
+            if (roles == null || texts == null) {
+                return turns;
+            }
+            int n = Math.min(roles.size(), texts.size());
+            for (int i = 0; i < n; i++) {
+                turns.add(new ChatMessage(ChatMessage.Role.fromWire(roles.get(i)), texts.get(i)));
+            }
+        } catch (RuntimeException | LinkageError e) {
+            log("OWASP Top 10 Helper could not read a saved AI chat from the project: " + e);
+            turns.clear();
+        }
+        return turns;
+    }
+
     /** The request and response saved with a finding, or null. Reads the project on the calling thread. */
     public HttpRequestResponse loadEvidence(String id) {
         if (data == null || id == null) {
@@ -166,10 +210,48 @@ public final class FindingStore {
         });
     }
 
-    /** Deletes one saved finding and its request and response. Runs in the background. */
+    /**
+     * Saves the AI Chat conversation for a finding, replacing any saved before. An empty or null list
+     * deletes the saved chat. Runs in the background, in order, on the storage thread.
+     */
+    public void saveChat(String id, List<ChatMessage> turns) {
+        if (id == null) {
+            return;
+        }
+        // Copy now: the caller's list lives on the Swing thread and must not be read from the writer thread.
+        List<ChatMessage> copy = turns == null ? List.of() : new ArrayList<>(turns);
+        submit(() -> {
+            String key = CHAT_PREFIX + id;
+            if (copy.isEmpty()) {
+                if (data.childObjectKeys().contains(key)) {
+                    data.deleteChildObject(key);
+                }
+                return;
+            }
+            PersistedObject c = PersistedObject.persistedObject();
+            c.setInteger(K_FORMAT, FORMAT);
+            PersistedList<String> roles = PersistedList.persistedStringList();
+            PersistedList<String> texts = PersistedList.persistedStringList();
+            for (ChatMessage m : copy) {
+                if (m == null || m.role() == ChatMessage.Role.SYSTEM) {
+                    continue; // the system rules are rebuilt each request, never saved
+                }
+                roles.add(m.role().wire());
+                texts.add(m.text());
+            }
+            c.setStringList(K_CHAT_ROLES, roles);
+            c.setStringList(K_CHAT_TEXTS, texts);
+            data.setChildObject(key, c);
+        });
+    }
+
+    /** Deletes one saved finding, its request and response, and its saved chat. Runs in the background. */
     public void delete(String id) {
         submit(() -> {
             data.deleteChildObject(FINDING_PREFIX + id);
+            if (data.childObjectKeys().contains(CHAT_PREFIX + id)) {
+                data.deleteChildObject(CHAT_PREFIX + id);
+            }
             String evidenceKey = EVIDENCE_PREFIX + id;
             if (data.httpRequestResponseKeys().contains(evidenceKey)) {
                 data.deleteHttpRequestResponse(evidenceKey);
@@ -181,7 +263,7 @@ public final class FindingStore {
     public void deleteAll() {
         submit(() -> {
             for (String key : new ArrayList<>(data.childObjectKeys())) {
-                if (key.startsWith(FINDING_PREFIX)) {
+                if (key.startsWith(FINDING_PREFIX) || key.startsWith(CHAT_PREFIX)) {
                     data.deleteChildObject(key);
                 }
             }
