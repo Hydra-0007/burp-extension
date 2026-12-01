@@ -108,7 +108,7 @@ build/libs/owasp-top10-helper.jar
 The Montoya API is a `compileOnly` dependency (Burp provides it at runtime), so it is **not** bundled.
 The jar contains only this extension's classes.
 
-> **Prebuilt jar:** a jar is built by CI on every push and attached to each [GitHub Release](https://github.com/Hydra-0007/burp-extension/releases) (and to every CI run as a build artifact), so you can download one instead of building. It is no longer committed to the repository, so the source and the shipped jar can't drift apart.
+> **Prebuilt jar:** a ready-to-load jar is committed at `dist/owasp-top10-helper.jar`, so you can download it straight from the repository without building. CI also builds the jar on every push and attaches it to each [GitHub Release](https://github.com/Hydra-0007/burp-extension/releases) and to every CI run as a build artifact. If you change the source, rebuild and refresh the committed jar (or use the CI artifact) so the two don't drift apart.
 
 ## Load into Burp
 
