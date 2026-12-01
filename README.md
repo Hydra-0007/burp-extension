@@ -176,6 +176,9 @@ Select a row to see it in the tabs below the list:
   files or the project file, rather than in memory.
 - **AI analysis**: the reply from the optional AI assistant, once you ask it about the finding (see
   [AI assistant](#ai-assistant-optional)).
+- **AI Chat**: a back-and-forth conversation with your AI provider about the selected finding and its request
+  and response, with quick-question buttons and a **Send request to Repeater** button for any request the AI
+  writes (see [Chat about a finding](#chat-about-a-finding)).
 - **Activity log**: a timestamped record of the background work the dashboard starts, so you can see what the
   extension and the AI are doing. It logs scans and AI tasks when they start, finish or fail, and AI lines
   name the model, so you can tell when finding data was sent to a provider. It does not log every request as
@@ -279,7 +282,9 @@ findings keep the time they were first seen, and seeing one again doesn't add a 
 back when you reopen it.
 
 Burp keeps extension data under the extension's name, so a newer build of this jar lists the findings saved by
-an older one. Replies in the **AI analysis** tab aren't saved; ask again after a restart. The saved requests
+an older one. **AI Chat** conversations are saved in the project too, next to their finding, and come back
+with it; the one-off replies in the **AI analysis** tab are not saved, so ask again after a restart. The
+saved conversations contain the redacted request and response text that was discussed. The saved requests
 and responses can contain cookies and tokens, like the HTTP history Burp already keeps in the project file.
 
 ## Exporting a report
@@ -318,6 +323,9 @@ to the target, **except "Analyze & test a request"**, which actively sends reque
   including possible logic/access-control flaws (IDOR, authorization gaps), and add them as leads tagged
   `[AI]`.
 - **Build a test request** — write a request that would confirm a finding, ready to send to Repeater.
+- **Chat about a finding** — hold a back-and-forth conversation about one finding and its request/response in
+  the **AI Chat** tab, with follow-up questions. Reads only; the conversation is saved in the Burp project
+  (see [Chat about a finding](#chat-about-a-finding)).
 - **Analyze a specific request** — right-click any request in Burp (Proxy history, Repeater, Site map, ...)
   and send it to the AI to check that one request, even if nothing flagged it. Reads only; sends nothing.
 - **Analyze & test a request (sends traffic)** — the active version of the above: the AI builds test requests,
@@ -412,6 +420,29 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
   requests are tested, sent requests go through Burp and show in your Proxy/Logger history, and a **Cancel AI
   task** button stops the run. This actively attacks the target — use it only where you are authorized.
 
+### Chat about a finding
+
+Select a finding and open the **AI Chat** tab under the list to hold a conversation about it. Unlike the
+one-shot **Ask AI about this finding**, the chat keeps the back-and-forth, so you can ask follow-ups.
+
+- **What it sends.** The first message carries the finding and its request and response, redacted by the same
+  [redactor](#privacy-and-safety) as every other AI feature. The **Send to AI** tick boxes (**Finding**,
+  **Request**, **Response**) let you drop any part — useful when the response is large and you only want to
+  discuss the request. Each later message re-sends the conversation so the model keeps the thread; a long
+  chat is trimmed to fit, but the first message (the evidence) and your newest question are always kept.
+- **Quick questions.** Buttons across the bottom ask the common ones in one click — *Is it real?*, *How to
+  confirm*, *Test request*, *Impact*, *Fix*, *Report* — or type your own (Enter sends, Shift+Enter adds a
+  line).
+- **Send request to Repeater.** When a reply contains a raw HTTP request, the **Send request to Repeater**
+  button opens it in Repeater, restoring the real `Cookie` and `Authorization` headers the AI only saw
+  redacted (as [build a test request](#use-it) does). Review it before sending; only test authorized targets.
+- **Read-only.** The chat never sends traffic to the target itself; only Repeater does, when you choose.
+- **Saved with the project.** Each finding's conversation is saved in the Burp project (Burp Pro) and comes
+  back when you reopen it, next to the finding (see [Saved with the project](#saved-with-the-project)). In
+  Burp Community, which has no project storage, chats stay in memory and are lost when the extension reloads.
+- **Stop** interrupts a reply in progress. Replies are shown as plain text (HTML-escaped), so a reply can
+  never make the panel fetch remote content.
+
 ### Privacy and safety
 
 - It runs **only when you click**. Nothing is sent while you browse. All AI features only **read** traffic
@@ -456,6 +487,8 @@ src/main/java/com/owasphelper/
 │   ├── AiClient.java                 # OpenAI-compatible chat-completions call over the JDK HTTP client
 │   ├── FindingPrompt.java            # builds the system/user prompt for the "explain a finding" reply
 │   ├── AiTasks.java                  # review, find-issues and build-test-request prompts + reply parsing
+│   ├── ChatMessage.java              # one AI Chat turn (role + text)
+│   ├── ChatSession.java              # one finding's chat: turns, attached context, history trimming
 │   ├── Redactor.java                 # strips secrets and trims evidence before it is sent
 │   └── AiException.java              # a failed AI request, with a user-facing message
 ├── scan/
@@ -477,6 +510,7 @@ src/main/java/com/owasphelper/
 ├── ui/
 │   ├── DashboardTab.java             # Swing suite tab: findings list, message viewers, menu, export, Ask AI
 │   ├── ActivityLog.java              # the "Activity log" tab: timestamped record of scans and AI tasks
+│   ├── ChatPanel.java                # the "AI Chat" tab: per-finding conversation with the AI provider
 │   ├── AiContextMenu.java            # right-click "Analyze request with AI" in Proxy, Repeater, Site map
 │   └── AiSettingsDialog.java         # dialog for the AI provider, key and model
 └── util/

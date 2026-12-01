@@ -16,6 +16,8 @@ import com.owasphelper.ai.AiClient;
 import com.owasphelper.ai.AiException;
 import com.owasphelper.ai.AiSettings;
 import com.owasphelper.ai.AiTasks;
+import com.owasphelper.ai.ChatMessage;
+import com.owasphelper.ai.ChatSession;
 import com.owasphelper.ai.FindingPrompt;
 import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
@@ -139,6 +141,7 @@ public final class DashboardTab implements FindingListener {
     private final JEditorPane aiOutput;
     private final JTabbedPane detailTabs;
     private final JScrollPane aiScroll;
+    private final ChatPanel chatPanel;
     private final ActivityLog activityLog = new ActivityLog();
     private final HttpRequestEditor requestViewer;
     private final HttpResponseEditor responseViewer;
@@ -232,11 +235,13 @@ public final class DashboardTab implements FindingListener {
         emptyResponse = HttpResponse.httpResponse("");
 
         aiScroll = new JScrollPane(aiOutput);
+        chatPanel = new ChatPanel(new ChatHost());
         detailTabs = new JTabbedPane();
         detailTabs.addTab("Advisory", new JScrollPane(advisory));
         detailTabs.addTab("Request", requestViewer.uiComponent());
         detailTabs.addTab("Response", responseViewer.uiComponent());
         detailTabs.addTab("AI analysis", aiScroll);
+        detailTabs.addTab("AI Chat", chatPanel.uiComponent());
         detailTabs.addTab("Activity log", activityLog.uiComponent());
 
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(table), detailTabs);
@@ -870,6 +875,7 @@ public final class DashboardTab implements FindingListener {
             // Nothing selected, for example because "Show only in-scope" just hid the selected finding.
             advisory.setText(wrapHtml(SELECT_PROMPT));
             showMessages(null, null);
+            chatPanel.clearTarget();
             return;
         }
         OwaspFinding f = r.finding;
@@ -913,6 +919,15 @@ public final class DashboardTab implements FindingListener {
                 }
             }.execute();
         }
+
+        // Point the AI Chat tab at this finding. The conversation lives on the row, so switching rows and
+        // back keeps it, and it is saved in the Burp project. Evidence is read lazily, off the EDT, by the
+        // chat panel through this loader.
+        if (r.chatSession == null) {
+            r.chatSession = new ChatSession();
+        }
+        final Row chatRow = r;
+        chatPanel.showFinding(r.id, f, r.host, r.url, edition.get(), r.chatSession, () -> evidence(chatRow));
     }
 
     /**
@@ -1846,6 +1861,7 @@ public final class DashboardTab implements FindingListener {
         if (task != null) {
             task.cancel(true);
         }
+        chatPanel.shutdown();
     }
 
     private static String hostOf(HttpRequestResponse rr) {
@@ -2010,6 +2026,97 @@ public final class DashboardTab implements FindingListener {
         return "<html><body style='font-family:sans-serif; margin:6px;'>" + inner + "</body></html>";
     }
 
+    /**
+     * Sends a raw request the AI wrote in the chat to Repeater. Loads the finding's evidence off the EDT to
+     * recover the target service and to restore the real {@code Cookie}/{@code Authorization} headers the AI
+     * only saw redacted, and ensures the request is well-formed so Repeater doesn't hang on a missing blank
+     * line. Mirrors {@link #sendAiTestRequest(Row)}.
+     */
+    private void sendChatRequestToRepeater(Supplier<HttpRequestResponse> loader, String rawRequest, String tabName) {
+        if (rawRequest == null || rawRequest.isBlank()) {
+            return;
+        }
+        new SwingWorker<HttpRequestResponse, Void>() {
+            @Override
+            protected HttpRequestResponse doInBackground() {
+                return loader == null ? null : loader.get();
+            }
+
+            @Override
+            protected void done() {
+                HttpRequestResponse ev;
+                try {
+                    ev = get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (ExecutionException | CancellationException e) {
+                    ev = null;
+                }
+                if (ev == null || ev.httpService() == null) {
+                    JOptionPane.showMessageDialog(dialogParent(),
+                            "No target service is known for this finding, so the request can't be sent.",
+                            "Send request to Repeater", JOptionPane.INFORMATION_MESSAGE);
+                    return;
+                }
+                try {
+                    String raw = AiTasks.ensureRequestWellFormed(AiTasks.restoreRedactedHeaders(rawRequest, ev));
+                    HttpRequest request = HttpRequest.httpRequest(ev.httpService(), raw);
+                    String name = tabName == null || tabName.isBlank() ? "chat" : tabName;
+                    if (name.length() > REPEATER_TAB_NAME_LIMIT - 4) {
+                        name = name.substring(0, REPEATER_TAB_NAME_LIMIT - 7) + "...";
+                    }
+                    api.repeater().sendToRepeater(request, "AI " + name);
+                    logActivity("Sent AI chat request to Repeater"
+                            + (tabName == null || tabName.isBlank() ? "" : " for \"" + tabName + "\"") + ".");
+                } catch (RuntimeException e) {
+                    JOptionPane.showMessageDialog(dialogParent(),
+                            "Could not build the request to send: " + e.getMessage(),
+                            "Send request to Repeater", JOptionPane.ERROR_MESSAGE);
+                }
+            }
+        }.execute();
+    }
+
+    /** Bridges the AI Chat tab to the dashboard's AI settings, project store, Repeater and Activity log. */
+    private final class ChatHost implements ChatPanel.Host {
+        @Override
+        public boolean ensureAiConfigured() {
+            return DashboardTab.this.ensureAiConfigured();
+        }
+
+        @Override
+        public AiSettings.Snapshot aiSnapshot() {
+            return aiSettings.snapshot();
+        }
+
+        @Override
+        public void logActivity(String message) {
+            DashboardTab.this.logActivity(message);
+        }
+
+        @Override
+        public void persistChat(String rowId, ChatSession session) {
+            store.saveChat(rowId, session == null ? null : session.turns());
+        }
+
+        @Override
+        public List<ChatMessage> loadPersistedChat(String rowId) {
+            return store.loadChat(rowId);
+        }
+
+        @Override
+        public void sendChatRequestToRepeater(Supplier<HttpRequestResponse> evidenceLoader, String rawRequest,
+                                              String tabName) {
+            DashboardTab.this.sendChatRequestToRepeater(evidenceLoader, rawRequest, tabName);
+        }
+
+        @Override
+        public Component dialogParent() {
+            return DashboardTab.this.dialogParent();
+        }
+    }
+
     private static final class Row {
         /** The row's id in the Burp project, see {@link FindingStore}. */
         final String id;
@@ -2032,6 +2139,8 @@ public final class DashboardTab implements FindingListener {
         String aiReason;
         /** The last raw request the AI built for this finding, for "Send AI test request to Repeater". */
         String aiTestRequest;
+        /** This finding's AI Chat conversation; created on first use, saved in the Burp project. */
+        ChatSession chatSession;
 
         Row(String id, OffsetDateTime firstSeen, OwaspFinding finding, String host, String url,
             HttpRequestResponse evidence) {

@@ -67,8 +67,22 @@ public final class AiClient {
         return complete(cfg, systemMessage, userMessage, true);
     }
 
+    /**
+     * Sends a multi-turn chat and returns the assistant's reply, for the AI Chat tab. The {@code messages}
+     * already include the system rules and the context-bearing first turn. No strict-JSON format is asked
+     * for, because chat replies are free text.
+     */
+    public static String chat(Snapshot cfg, List<ChatMessage> messages) throws AiException {
+        return post(cfg, requestBody(cfg, messages, false));
+    }
+
     private static String complete(Snapshot cfg, String systemMessage, String userMessage, boolean jsonObject)
             throws AiException {
+        return post(cfg, requestBody(cfg, systemMessage, userMessage, jsonObject));
+    }
+
+    /** Validates the configuration, POSTs the body to the chat-completions endpoint, and returns the reply. */
+    private static String post(Snapshot cfg, String body) throws AiException {
         if (cfg == null || cfg.baseUrl().isBlank()) {
             throw new AiException("No AI endpoint is configured. Set one in AI \u25be \u2192 Settings...");
         }
@@ -76,7 +90,6 @@ public final class AiClient {
             throw new AiException("No AI model is configured. Set one in AI \u25be \u2192 Settings...");
         }
 
-        String body = requestBody(cfg, systemMessage, userMessage, jsonObject);
         HttpRequest.Builder request = HttpRequest.newBuilder(endpoint(cfg.baseUrl()))
                 .timeout(REQUEST_TIMEOUT)
                 .header("Content-Type", "application/json")
@@ -222,11 +235,26 @@ public final class AiClient {
      * rejects it.
      */
     static String requestBody(Snapshot cfg, String systemMessage, String userMessage, boolean jsonObject) {
+        return requestBody(cfg, List.of(ChatMessage.system(systemMessage), ChatMessage.user(userMessage)), jsonObject);
+    }
+
+    /**
+     * Builds the chat-completions request body for an arbitrary list of messages. The two-message
+     * {@link #requestBody(Snapshot, String, String, boolean)} delegates here, so the single-prompt tasks
+     * and the chat produce the same wire format.
+     */
+    static String requestBody(Snapshot cfg, List<ChatMessage> messages, boolean jsonObject) {
         StringBuilder b = new StringBuilder(512);
         b.append("{\"model\":").append(Json.quote(cfg.model()));
         b.append(",\"messages\":[");
-        b.append("{\"role\":\"system\",\"content\":").append(Json.quote(systemMessage)).append('}');
-        b.append(",{\"role\":\"user\",\"content\":").append(Json.quote(userMessage)).append('}');
+        for (int i = 0; i < messages.size(); i++) {
+            ChatMessage m = messages.get(i);
+            if (i > 0) {
+                b.append(',');
+            }
+            b.append("{\"role\":").append(Json.quote(m.role().wire()))
+                    .append(",\"content\":").append(Json.quote(m.text())).append('}');
+        }
         b.append(']');
         if (jsonObject && cfg.jsonMode()) {
             b.append(",\"response_format\":{\"type\":\"json_object\"}");
