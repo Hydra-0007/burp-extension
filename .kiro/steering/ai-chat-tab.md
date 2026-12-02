@@ -4,7 +4,7 @@ inclusion: always
 
 # AI Chat tab — plan and deferred work
 
-Status: **plan approved, implementation pending.** This note records decisions so they
+Status: **v1 implemented (PR #19, merged 2026-12-01).** This note records decisions so they
 carry across sessions. When work on the AI Chat feature resumes, remind the user about
 the **Deferred follow-ups** below before starting.
 

@@ -154,6 +154,12 @@ public final class ChatSession {
      * block attached, then as many of the most recent turns as fit {@code budgetChars}. The first turn
      * (which carries the evidence) and the last turn (the current question) are always kept, so trimming a
      * long chat never drops the evidence or the question the user just asked.
+     *
+     * <p>{@code budgetChars} limits the <b>conversation history</b> re-sent, not the attached context block.
+     * The context (the redacted request/response) is sent with the first turn every message by design, so
+     * charging it against the budget — as an earlier version did — left no room for earlier turns once the
+     * evidence was large (a few KB is normal), and follow-ups silently lost the prior answers. It is now sent
+     * in addition to the history budget.</p>
      */
     public List<ChatMessage> buildMessages(String contextBlock, int budgetChars) {
         List<ChatMessage> out = new ArrayList<>();
@@ -171,7 +177,10 @@ public final class ChatSession {
             return out;
         }
         ChatMessage last = turns.get(size - 1);
-        int used = firstText.length() + last.text().length();
+        // Charge the budget for the conversation turns only, using the first turn's own text rather than
+        // firstText (which also carries the context block). The context is sent regardless, so counting it
+        // here would crowd out the earlier turns whenever the evidence was large.
+        int used = turns.get(0).text().length() + last.text().length();
         LinkedList<ChatMessage> middle = new LinkedList<>();
         // Newest-first, so the most recent context is kept when the budget is tight; skip (not stop) on an
         // over-budget turn, so a smaller older turn can still fit after a large one is left out.

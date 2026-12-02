@@ -328,10 +328,21 @@ final class Redactor {
         return sb.toString();
     }
 
+    /**
+     * A JSON {@code "name": value} pair whose value is a string or a number. The string alternative is
+     * written as an unrolled loop ({@code "[^"\\]*+(?:\\.[^"\\]*+)*+"}) rather than the equivalent
+     * {@code "(?:\\.|[^"\\])*"}: Java's regex engine recurses once per character through the latter, so a
+     * long string value (from about 1,600 characters, which base64 blobs and embedded HTML easily reach)
+     * overflowed the stack. That turned redaction into a {@code StackOverflowError} and broke every AI
+     * feature, because all of them redact the message first. The unrolled form matches the same text with
+     * no per-character recursion. Compiled once, like the other patterns here.
+     */
+    private static final Pattern JSON_FIELD = Pattern.compile(
+            "\"([A-Za-z0-9_\\-]+)\"\\s*:\\s*(\"[^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+\"|-?\\d+(?:\\.\\d+)?)");
+
     /** Redacts {@code "name": "value"} and {@code "name": 123456} where the name is sensitive. */
     private static String redactJsonFields(String body) {
-        Matcher m = Pattern.compile("\"([A-Za-z0-9_\\-]+)\"\\s*:\\s*(\"(?:\\\\.|[^\"\\\\])*\"|-?\\d+(?:\\.\\d+)?)")
-                .matcher(body);
+        Matcher m = JSON_FIELD.matcher(body);
         StringBuilder sb = new StringBuilder(body.length());
         while (m.find()) {
             if (isSensitiveName(m.group(1))) {

@@ -143,7 +143,9 @@ public final class ChatPanel {
     }
 
     private JPanel header() {
-        aboutLabel.putClientProperty("html.disable", null);
+        // The label shows the finding name and URL, which can come from the target or the AI: never render
+        // them as HTML, even if one ever starts with "<html>".
+        aboutLabel.putClientProperty("html.disable", Boolean.TRUE);
         JPanel sendOptions = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         sendOptions.add(new JLabel("Send to AI:"));
         sendOptions.add(includeFinding);
@@ -340,6 +342,15 @@ public final class ChatPanel {
         if (text.isEmpty()) {
             return;
         }
+        // A saved conversation is read from the project in the background (see loadPersistedThenRender). Until
+        // that finishes, the session looks empty; adding a question and persisting now would overwrite the
+        // saved chat before it is restored. Only block this brief window: an empty, not-yet-loaded session.
+        if (session.isEmpty() && !session.isLoadedFromProject()) {
+            JOptionPane.showMessageDialog(host.dialogParent(),
+                    "Still loading this finding's saved conversation. Try again in a moment.", "AI Chat",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
         if (!host.ensureAiConfigured()) {
             return;
         }
@@ -386,18 +397,23 @@ public final class ChatPanel {
             protected void done() {
                 busy.set(false);
                 setBusyUi(false);
-                if (unloaded || session != s) {
-                    return; // the user moved to another finding, or the extension unloaded
-                }
+                // The reply belongs to session s even if the user has since selected another finding, so
+                // store and save it either way, keyed by its own row id; only the on-screen redraw is skipped
+                // when s is no longer the finding being shown (or the extension is unloading).
+                boolean showing = !unloaded && session == s;
                 try {
                     String reply = get();
                     s.addAssistant(reply);
                     host.persistChat(id, s);
                     host.logActivity("AI chat: reply received about \"" + f.name() + "\".");
-                    renderTranscript();
+                    if (showing) {
+                        renderTranscript();
+                    }
                 } catch (CancellationException ex) {
                     host.logActivity("AI chat: reply cancelled about \"" + f.name() + "\".");
-                    renderTranscript();
+                    if (showing) {
+                        renderTranscript();
+                    }
                 } catch (InterruptedException ex) {
                     Thread.currentThread().interrupt();
                 } catch (ExecutionException ex) {
@@ -405,7 +421,9 @@ public final class ChatPanel {
                     String msg = cause == null ? ex.toString()
                             : (cause.getMessage() == null ? cause.toString() : cause.getMessage());
                     host.logActivity("AI chat: request failed about \"" + f.name() + "\": " + msg);
-                    renderError(msg);
+                    if (showing) {
+                        renderError(msg);
+                    }
                 }
             }
         };
@@ -422,6 +440,14 @@ public final class ChatPanel {
 
     private void clearChat() {
         if (session == null || session.isEmpty()) {
+            return;
+        }
+        if (busy.get()) {
+            // A reply is on its way and will be stored into this session when it lands; clearing now would be
+            // undone by it. Guard here too, in case the disabled button is somehow bypassed.
+            JOptionPane.showMessageDialog(host.dialogParent(),
+                    "A reply is still coming. Wait for it, or press Stop, before clearing the chat.",
+                    "Clear chat", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
         int choice = JOptionPane.showConfirmDialog(host.dialogParent(),
@@ -541,9 +567,16 @@ public final class ChatPanel {
     }
 
     private void setBusyUi(boolean busyNow) {
-        sendButton.setEnabled(!busyNow && finding != null);
+        boolean ready = !busyNow && finding != null;
+        sendButton.setEnabled(ready);
         stopButton.setVisible(busyNow);
-        input.setEnabled(!busyNow && finding != null);
+        input.setEnabled(ready);
+        // Clearing the conversation while its reply is in flight would race the reply back into the cleared
+        // session, so disable it (and the quick-question buttons) until the reply lands.
+        clearChatButton.setEnabled(ready);
+        for (Component c : quickButtonsPanel()) {
+            c.setEnabled(ready);
+        }
         if (busyNow) {
             sendToRepeaterButton.setEnabled(false);
         }
