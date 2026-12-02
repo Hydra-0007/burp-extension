@@ -1,5 +1,8 @@
 package com.owasphelper.ai;
 
+import burp.api.montoya.http.message.HttpHeader;
+import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
 import com.owasphelper.model.OwaspCategory;
@@ -9,8 +12,10 @@ import com.owasphelper.util.Json;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.OutputStream;
+import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -44,6 +49,8 @@ public final class AiTests {
         settingsTests();
         requestShapeTests();
         testFindingTests();
+        verdictTests();
+        restoreRedactedTests();
         httpTests();
 
         System.out.println();
@@ -166,6 +173,19 @@ public final class AiTests {
                 built.get(built.size() - 1).text().equals("LAST"));
         check("a tiny budget drops middle turns", built.size() < s.turns().size());
 
+        // A large context block must not crowd the conversation history out of the budget: the budget covers
+        // the turns, and the context is sent on top of it. A prior answer survives a local-sized (6000) budget
+        // even when the evidence is several KB (which charging the context against the budget used to drop).
+        ChatSession ev = new ChatSession();
+        ev.addUser("Is it real?");
+        ev.addAssistant("Likely real: the CSP header is missing. " + "d".repeat(300));
+        ev.addUser("How do I confirm it?");
+        String bigContext = "CONTEXT-" + "e".repeat(5800); // ~5.8 KB, the size a real finding's evidence reaches
+        List<ChatMessage> withCtx = ev.buildMessages(bigContext, 6000); // 6000 = ChatPanel's local budget
+        check("large context keeps the prior answer (history budget excludes the context)",
+                withCtx.stream().anyMatch(m -> m.role() == ChatMessage.Role.ASSISTANT));
+        check("big context still attached to the first turn", withCtx.get(1).text().contains("CONTEXT-"));
+
         // An empty conversation sends only the system rules.
         check("empty session sends only the system message",
                 new ChatSession().buildMessages("CTX", 1000).size() == 1);
@@ -222,6 +242,25 @@ public final class AiTests {
         String enc = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
                 + "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFsecretbytes\n-----END ENCRYPTED PRIVATE KEY-----";
         check("encrypted private key redacted", !Redactor.redact(enc).contains("MIIFsecretbytes"));
+
+        // A long JSON string value must not overflow the field regex (it used to recurse once per character,
+        // throwing StackOverflowError from about 1,600 characters and breaking every AI feature). The 200 KB
+        // value is last so the regex has to scan it; the earlier fields sit before the 4,000-char truncation,
+        // so they prove redaction still works around a long value rather than just being cut off.
+        String longJson = "POST /u HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n\r\n"
+                + "{\"note\":\"keepme\",\"password\":\"hunter2\",\"image\":\"" + "QUJD".repeat(50_000) + "\"}";
+        String redLong = null;
+        boolean overflowed = false;
+        try {
+            redLong = Redactor.redact(longJson);
+        } catch (StackOverflowError e) {
+            overflowed = true;
+        }
+        check("long JSON string value does not overflow redaction", !overflowed);
+        check("long JSON: sensitive field before the long value redacted",
+                redLong != null && !redLong.contains("hunter2") && redLong.contains("[redacted]"));
+        check("long JSON: non-sensitive field before the long value kept",
+                redLong != null && redLong.contains("keepme"));
     }
 
     // ---- redaction ----
@@ -397,6 +436,94 @@ public final class AiTests {
         check("possible -> TENTATIVE confidence", f2.confidence() == AuditIssueConfidence.TENTATIVE);
         check("empty remediation filled with guidance", !f2.remediation().isBlank());
         check("no evidence -> no markers", f2.responseMarkers().isEmpty());
+    }
+
+    // ---- review verdict parsing, including negated free-text verdicts ----
+
+    private static void verdictTests() {
+        System.out.println("AiTasks.toVerdict");
+        check("'real' -> real", AiTasks.toVerdict("real") == AiTasks.Verdict.LIKELY_REAL);
+        check("'false_positive' -> false positive",
+                AiTasks.toVerdict("false_positive") == AiTasks.Verdict.LIKELY_FALSE_POSITIVE);
+        check("'uncertain' -> uncertain", AiTasks.toVerdict("uncertain") == AiTasks.Verdict.UNCERTAIN);
+        check("'not real' -> false positive",
+                AiTasks.toVerdict("not real") == AiTasks.Verdict.LIKELY_FALSE_POSITIVE);
+        check("'not a true positive' -> false positive",
+                AiTasks.toVerdict("not a true positive") == AiTasks.Verdict.LIKELY_FALSE_POSITIVE);
+        check("'unlikely to be real' -> false positive",
+                AiTasks.toVerdict("unlikely to be real") == AiTasks.Verdict.LIKELY_FALSE_POSITIVE);
+        check("'isn't real' -> false positive",
+                AiTasks.toVerdict("isn't real") == AiTasks.Verdict.LIKELY_FALSE_POSITIVE);
+        check("'not a false positive' -> real",
+                AiTasks.toVerdict("not a false positive") == AiTasks.Verdict.LIKELY_REAL);
+        check("'real, not false' -> real", AiTasks.toVerdict("real, not false") == AiTasks.Verdict.LIKELY_REAL);
+        check("'false positive, not real' -> false positive",
+                AiTasks.toVerdict("false positive, not real") == AiTasks.Verdict.LIKELY_FALSE_POSITIVE);
+        check("negator in an earlier clause doesn't flip: 'no, it's real' -> real",
+                AiTasks.toVerdict("no, it's real") == AiTasks.Verdict.LIKELY_REAL);
+        check("'likely_real' -> real", AiTasks.toVerdict("likely_real") == AiTasks.Verdict.LIKELY_REAL);
+        check("no verdict word -> uncertain", AiTasks.toVerdict("can't tell") == AiTasks.Verdict.UNCERTAIN);
+        check("null -> uncertain", AiTasks.toVerdict(null) == AiTasks.Verdict.UNCERTAIN);
+    }
+
+    // ---- putting real values back into an AI-built request ----
+
+    private static void restoreRedactedTests() {
+        System.out.println("AiTasks.restoreRedactedQuery / restoreRedactedValues");
+        String original = "GET /api/items?api_key=K-123&page=2 HTTP/1.1\r\nHost: ex.com\r\n\r\n";
+        check("redactor blanks the query value", Redactor.redact(original).contains("api_key=[redacted]"));
+        check("redact then restore gives the original request line back",
+                AiTasks.restoreRedactedQuery(Redactor.redact(original), original).startsWith(
+                        "GET /api/items?api_key=K-123&page=2 HTTP/1.1\r\n"));
+
+        String probe = "GET /api/items?api_key=[redacted]&page=3%27 HTTP/1.1\r\nHost: ex.com\r\n\r\n";
+        String restored = AiTasks.restoreRedactedQuery(probe, original);
+        check("redacted value restored, the AI's probe value kept",
+                restored.equals("GET /api/items?api_key=K-123&page=3%27 HTTP/1.1\r\nHost: ex.com\r\n\r\n"));
+        check("URL-encoded marker restored", AiTasks.restoreRedactedQuery(
+                "GET /api/items?api_key=%5Bredacted%5D HTTP/1.1\r\n\r\n", original)
+                .startsWith("GET /api/items?api_key=K-123 HTTP/1.1\r\n"));
+        check("repeated names restored in order", AiTasks.restoreRedactedQuery(
+                "GET /a?t=[redacted]&t=[redacted] HTTP/1.1\r\n\r\n", "GET /a?t=A&t=B HTTP/1.1\r\n\r\n")
+                .startsWith("GET /a?t=A&t=B HTTP/1.1"));
+        check("parameter the original lacks is left alone", AiTasks.restoreRedactedQuery(
+                "GET /a?other=[redacted] HTTP/1.1\r\n\r\n", original).contains("other=[redacted]"));
+        check("original without a query changes nothing", AiTasks.restoreRedactedQuery(
+                probe, "GET /api/items HTTP/1.1\r\n\r\n").equals(probe));
+        String withBody = AiTasks.restoreRedactedQuery(
+                "POST /a?api_key=[redacted] HTTP/1.1\r\nHost: ex.com\r\n\r\nnote=?api_key=[redacted]", original);
+        check("only the request line is touched", withBody.startsWith("POST /a?api_key=K-123 HTTP/1.1\r\n")
+                && withBody.endsWith("\r\n\r\nnote=?api_key=[redacted]"));
+
+        // End to end, as the dashboard calls it: headers and query values both come back.
+        HttpRequestResponse exchange = exchange(
+                "GET /api?api_key=K1&q=x HTTP/1.1\r\nHost: ex.com\r\nCookie: sid=S1\r\n\r\n",
+                "Host", "ex.com", "Cookie", "sid=S1");
+        String aiRequest = "GET /api?api_key=[redacted]&q=%27 HTTP/1.1\r\nHost: ex.com\r\nCookie: [redacted]\r\n\r\n";
+        String sendable = AiTasks.restoreRedactedValues(aiRequest, exchange);
+        check("restoreRedactedValues restores the query value",
+                sendable.startsWith("GET /api?api_key=K1&q=%27 HTTP/1.1\r\n"));
+        check("restoreRedactedValues restores the cookie", sendable.contains("\r\nCookie: sid=S1\r\n"));
+        check("restoreRedactedValues with no original changes nothing",
+                AiTasks.restoreRedactedValues(aiRequest, null).equals(aiRequest));
+    }
+
+    /** A minimal request/response whose request has this raw text and these header name/value pairs. */
+    private static HttpRequestResponse exchange(String rawRequest, String... headerNamesAndValues) {
+        List<HttpHeader> headers = new ArrayList<>();
+        for (int i = 0; i + 1 < headerNamesAndValues.length; i += 2) {
+            headers.add(fake(HttpHeader.class,
+                    Map.of("name", headerNamesAndValues[i], "value", headerNamesAndValues[i + 1])));
+        }
+        HttpRequest request = fake(HttpRequest.class, Map.of("toString", rawRequest, "headers", headers));
+        return fake(HttpRequestResponse.class, Map.of("request", request));
+    }
+
+    /** An interface proxy that answers each no-argument method from {@code values}, or null. */
+    @SuppressWarnings("unchecked")
+    private static <T> T fake(Class<T> type, Map<String, Object> values) {
+        return (T) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+                (proxy, method, args) -> values.get(method.getName()));
     }
 
     // ---- HTTP client ----

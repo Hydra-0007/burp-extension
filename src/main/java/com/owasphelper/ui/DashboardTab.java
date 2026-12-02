@@ -1195,7 +1195,7 @@ public final class DashboardTab implements FindingListener {
                     AiTasks.Review review = null;
                     try {
                         review = AiTasks.review(cfg, row.finding, labels, row.host, row.url, evidence(row));
-                    } catch (AiException | RuntimeException ex) {
+                    } catch (AiException | RuntimeException | StackOverflowError ex) {
                         if (isCancelled() || Thread.currentThread().isInterrupted()) {
                             break; // cancelled mid-request: don't count it as an error or mark the row
                         }
@@ -1229,16 +1229,19 @@ public final class DashboardTab implements FindingListener {
             protected void done() {
                 aiTaskRunning.set(false);
                 finishAiTask();
+                final String fatal = reportTaskFailure(this, "AI review");
                 final int errs = errors;
                 final int reviewedCount = reviewed;
                 final boolean cancelled = isCancelled();
+                final String state = cancelled ? "cancelled" : fatal != null ? "failed" : "complete";
                 SwingUtilities.invokeLater(() -> {
                     renderReviewSummary(rows, reviewedCount, cfg, counts, errs);
-                    setScanStatus("AI review " + (cancelled ? "cancelled" : "complete") + ": "
+                    setScanStatus("AI review " + state + ": "
                             + reviewedCount + " of " + cap + " finding" + (cap == 1 ? "" : "s") + " reviewed"
-                            + (errs > 0 ? " (" + errs + " failed)" : "") + ".");
+                            + (errs > 0 ? " (" + errs + " failed)" : "")
+                            + (fatal != null ? " (stopped: " + fatal + ")" : "") + ".");
                 });
-                logActivity("AI review " + (cancelled ? "cancelled" : "finished")
+                logActivity("AI review " + (cancelled ? "cancelled" : fatal != null ? "failed" : "finished")
                         + ": reviewed " + reviewedCount + " of " + cap
                         + ", likely real " + counts[AiTasks.Verdict.LIKELY_REAL.ordinal()]
                         + ", false positive " + counts[AiTasks.Verdict.LIKELY_FALSE_POSITIVE.ordinal()]
@@ -1422,7 +1425,7 @@ public final class DashboardTab implements FindingListener {
                 " ",
                 "In scope and will be tested: " + inScope.size() + " request" + (inScope.size() == 1 ? "" : "s")
                         + " on " + (hosts.isEmpty() ? "the target host" : String.join(", ", hosts)) + ".",
-                "Sent requests go through Burp and appear in your Proxy / Logger history.",
+                "Sent requests go through Burp and appear in Logger (not in Proxy history).",
                 " ",
                 labeled("Max requests to send this run:", maxField),
                 allowDestructive
@@ -1467,7 +1470,7 @@ public final class DashboardTab implements FindingListener {
                     List<AiTasks.Probe> probes;
                     try {
                         probes = AiTasks.proposeTests(cfg, base, budget);
-                    } catch (AiException | RuntimeException ex) {
+                    } catch (AiException | RuntimeException | StackOverflowError ex) {
                         errors++;
                         continue;
                     }
@@ -1490,7 +1493,7 @@ public final class DashboardTab implements FindingListener {
                                 onFinding(AiTasks.toTestFinding(tf, result), hostOf(result), urlOf(result), result);
                                 found.incrementAndGet();
                             }
-                        } catch (AiException | RuntimeException ex) {
+                        } catch (AiException | RuntimeException | StackOverflowError ex) {
                             errors++;
                         }
                     }
@@ -1502,23 +1505,27 @@ public final class DashboardTab implements FindingListener {
             protected void done() {
                 aiTaskRunning.set(false);
                 finishAiTask();
+                final String fatal = reportTaskFailure(this, "AI analyze & test");
                 final boolean cancelled = isCancelled();
                 final int errs = errors;
                 final int skip = skipped;
                 SwingUtilities.invokeLater(() -> {
-                    setScanStatus("AI test " + (cancelled ? "cancelled" : "complete") + ": sent " + sent.get()
+                    setScanStatus("AI test " + (cancelled ? "cancelled" : fatal != null ? "failed" : "complete")
+                            + ": sent " + sent.get()
                             + " request(s), " + found.get() + " lead(s)"
                             + (skip > 0 ? ", " + skip + " skipped" : "") + (errs > 0 ? ", " + errs + " failed" : "")
+                            + (fatal != null ? ", stopped: " + fatal : "")
                             + ".");
                     aiOutput.setText(wrapHtml("<h2>AI analyze &amp; test</h2><p>Sent <b>" + sent.get()
                             + "</b> request(s) to the target and added <b>" + found.get() + "</b> lead(s) to the "
                             + "list" + (skip > 0 ? " (" + skip + " skipped: out of scope or blocked method)" : "")
                             + (errs > 0 ? " (" + errs + " failed)" : "") + ".</p>"
                             + "<p style='color:#777;'>Leads are tagged <code>[AI test]</code> and can be wrong; "
-                            + "confirm each one. The sent requests are in your Burp history.</p>"));
+                            + "confirm each one. The sent requests are in Burp's Logger.</p>"));
                     aiOutput.setCaretPosition(0);
                 });
-                logActivity("AI analyze & test " + (cancelled ? "cancelled" : "finished") + ": sent " + sent.get()
+                logActivity("AI analyze & test " + (cancelled ? "cancelled" : fatal != null ? "failed" : "finished")
+                        + ": sent " + sent.get()
                         + ", leads " + found.get() + (skip > 0 ? ", skipped " + skip : "")
                         + (errs > 0 ? ", failed " + errs : "") + ".");
             }
@@ -1536,9 +1543,9 @@ public final class DashboardTab implements FindingListener {
             if (base.httpService() == null) {
                 return null;
             }
-            // The AI saw only redacted evidence, so restore real auth headers, then make the request
-            // well-formed (CRLF, terminated headers) so it doesn't hang the way the Repeater send did.
-            String raw = AiTasks.ensureRequestWellFormed(AiTasks.restoreRedactedHeaders(probe.rawRequest(), base));
+            // The AI saw only redacted evidence, so restore real auth headers and query values, then make the
+            // request well-formed (CRLF, terminated headers) so it doesn't hang the way the Repeater send did.
+            String raw = AiTasks.ensureRequestWellFormed(AiTasks.restoreRedactedValues(probe.rawRequest(), base));
             HttpRequest request = HttpRequest.httpRequest(base.httpService(), raw);
             // The AI only ever saw redacted evidence, so a restored request's body can differ in length
             // from whatever Content-Length the AI copied from the original (for example when a password it
@@ -1640,7 +1647,7 @@ public final class DashboardTab implements FindingListener {
                             foundIssues.add(finding.name());
                             added.incrementAndGet();
                         }
-                    } catch (AiException | RuntimeException ex) {
+                    } catch (AiException | RuntimeException | StackOverflowError ex) {
                         errors++;
                     }
                     done++;
@@ -1655,14 +1662,17 @@ public final class DashboardTab implements FindingListener {
             protected void done() {
                 aiTaskRunning.set(false);
                 finishAiTask();
+                final String fatal = reportTaskFailure(this, "AI analysis");
                 final int errs = errors;
                 final boolean cancelled = isCancelled();
+                final String state = cancelled ? "cancelled" : fatal != null ? "failed" : "complete";
                 SwingUtilities.invokeLater(() -> {
                     renderDiscoverySummary(items.size(), source, foundIssues, errs);
-                    setScanStatus("AI analysis " + (cancelled ? "cancelled" : "complete") + ": "
-                            + added.get() + " lead" + (added.get() == 1 ? "" : "s") + " added.");
+                    setScanStatus("AI analysis " + state + ": "
+                            + added.get() + " lead" + (added.get() == 1 ? "" : "s") + " added"
+                            + (fatal != null ? " (stopped: " + fatal + ")" : "") + ".");
                 });
-                logActivity("AI analysis " + (cancelled ? "cancelled" : "finished") + ": "
+                logActivity("AI analysis " + (cancelled ? "cancelled" : fatal != null ? "failed" : "finished") + ": "
                         + added.get() + " lead" + (added.get() == 1 ? "" : "s")
                         + " added" + (errs > 0 ? ", " + errs + " failed" : "") + ".");
             }
@@ -1740,8 +1750,9 @@ public final class DashboardTab implements FindingListener {
                             + "<pre style='white-space:pre-wrap; background:#f3f3f3; padding:6px;'>"
                             + Html.escape(request) + "</pre>"
                             + "<p style='color:#777;'>Any <code>[redacted]</code> <code>Cookie</code> or "
-                            + "<code>Authorization</code> header is restored from the original request when you "
-                            + "send it. The body can still be redacted or truncated, so check it first.</p>"
+                            + "<code>Authorization</code> header, and any <code>[redacted]</code> query-string "
+                            + "value, is restored from the original request when you send it. The body can still "
+                            + "be redacted or truncated, so check it first.</p>"
                             + "<hr><p style='color:#777;'>Generated by " + Html.escape(cfg.model())
                             + ". Review it before sending, and only test targets you are authorized to test.</p>";
                     aiOutput.setText(wrapHtml(html));
@@ -1800,11 +1811,11 @@ public final class DashboardTab implements FindingListener {
                 }
                 try {
                     // The AI only saw redacted evidence, so its request carries "[redacted]" for Cookie,
-                    // Authorization and similar. Put the real values back, or the test runs unauthenticated.
-                    // ensureRequestWellFormed guarantees the blank line that ends the headers, so Repeater
-                    // doesn't hang waiting for more and return "408 Request Timeout".
+                    // Authorization, sensitive query values and similar. Put the real values back, or the test
+                    // runs unauthenticated. ensureRequestWellFormed guarantees the blank line that ends the
+                    // headers, so Repeater doesn't hang waiting for more and return "408 Request Timeout".
                     String raw = AiTasks.ensureRequestWellFormed(
-                            AiTasks.restoreRedactedHeaders(target.aiTestRequest, ev));
+                            AiTasks.restoreRedactedValues(target.aiTestRequest, ev));
                     HttpRequest request = HttpRequest.httpRequest(ev.httpService(), raw);
                     String name = target.finding.name();
                     if (name.length() > REPEATER_TAB_NAME_LIMIT - 4) {
@@ -1826,6 +1837,27 @@ public final class DashboardTab implements FindingListener {
             return ex.toString();
         }
         return cause.getMessage() == null ? cause.toString() : cause.getMessage();
+    }
+
+    /**
+     * Surfaces a throwable that ended a background AI task without being caught per item, so a crash can't
+     * leave the status line reporting success. Logs it and returns a short message, or null when the task
+     * finished normally or was cancelled. Call from the worker's own {@code done()}, passing the worker.
+     */
+    private String reportTaskFailure(SwingWorker<Void, Void> worker, String taskName) {
+        try {
+            worker.get();
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (CancellationException e) {
+            return null; // the user cancelled; the loops already stopped between items
+        } catch (ExecutionException e) {
+            String message = causeMessage(e);
+            logActivity(taskName + " stopped unexpectedly: " + message);
+            return message;
+        }
     }
 
     /** Risk order for the Severity column: High, Medium, Low, Information, then anything else. */
@@ -2028,9 +2060,9 @@ public final class DashboardTab implements FindingListener {
 
     /**
      * Sends a raw request the AI wrote in the chat to Repeater. Loads the finding's evidence off the EDT to
-     * recover the target service and to restore the real {@code Cookie}/{@code Authorization} headers the AI
-     * only saw redacted, and ensures the request is well-formed so Repeater doesn't hang on a missing blank
-     * line. Mirrors {@link #sendAiTestRequest(Row)}.
+     * recover the target service and to restore the real {@code Cookie}/{@code Authorization} headers and
+     * query-string values the AI only saw redacted, and ensures the request is well-formed so Repeater doesn't
+     * hang on a missing blank line. Mirrors {@link #sendAiTestRequest(Row)}.
      */
     private void sendChatRequestToRepeater(Supplier<HttpRequestResponse> loader, String rawRequest, String tabName) {
         if (rawRequest == null || rawRequest.isBlank()) {
@@ -2060,7 +2092,7 @@ public final class DashboardTab implements FindingListener {
                     return;
                 }
                 try {
-                    String raw = AiTasks.ensureRequestWellFormed(AiTasks.restoreRedactedHeaders(rawRequest, ev));
+                    String raw = AiTasks.ensureRequestWellFormed(AiTasks.restoreRedactedValues(rawRequest, ev));
                     HttpRequest request = HttpRequest.httpRequest(ev.httpService(), raw);
                     String name = tabName == null || tabName.isBlank() ? "chat" : tabName;
                     if (name.length() > REPEATER_TAB_NAME_LIMIT - 4) {

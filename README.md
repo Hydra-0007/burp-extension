@@ -417,8 +417,9 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
   sent). On confirm, the AI
   builds probe requests, the extension **sends them to the target**, and the AI judges each response, adding
   `[AI test]` leads with the sent request and response as evidence (the proof highlighted). Only **in-scope**
-  requests are tested, sent requests go through Burp and show in your Proxy/Logger history, and a **Cancel AI
-  task** button stops the run. This actively attacks the target — use it only where you are authorized.
+  requests are tested, sent requests go through Burp and show in **Logger** (not in Proxy history, which only
+  records traffic through the proxy listener), and a **Cancel AI task** button stops the run. This actively
+  attacks the target — use it only where you are authorized.
 
 ### Chat about a finding
 
@@ -434,8 +435,9 @@ one-shot **Ask AI about this finding**, the chat keeps the back-and-forth, so yo
   confirm*, *Test request*, *Impact*, *Fix*, *Report* — or type your own (Enter sends, Shift+Enter adds a
   line).
 - **Send request to Repeater.** When a reply contains a raw HTTP request, the **Send request to Repeater**
-  button opens it in Repeater, restoring the real `Cookie` and `Authorization` headers the AI only saw
-  redacted (as [build a test request](#use-it) does). Review it before sending; only test authorized targets.
+  button opens it in Repeater, restoring the real `Cookie` and `Authorization` headers and query-string values
+  the AI only saw redacted (as [build a test request](#use-it) does). Review it before sending; only test
+  authorized targets.
 - **Read-only.** The chat never sends traffic to the target itself; only Repeater does, when you choose.
 - **Saved with the project.** Each finding's conversation is saved in the Burp project (Burp Pro) and comes
   back when you reopen it, next to the finding (see [Saved with the project](#saved-with-the-project)). In
@@ -456,11 +458,11 @@ one-shot **Ask AI about this finding**, the chat keeps the back-and-forth, so yo
   encrypted ones, JWTs), and the messages **truncated**. Reports and prompts never include your full session.
   This applies even with a local model, because an AI-suggested finding's text can be exported to a report.
 - When you send an AI-built test request to Repeater, the redacted `Cookie` and `Authorization` header values
-  are restored from the original request, so the test runs authenticated. The body can still be redacted or
-  truncated, so review it before sending.
+  and redacted query-string values (for example `?api_key=`) are restored from the original request, so the
+  test runs authenticated. The body can still be redacted or truncated, so review it before sending.
 - The call to the AI goes **straight to the provider you configured, not through Burp's proxy**, so it doesn't
   show up in your target's history. (The test requests that **Analyze & test** sends are the exception: those
-  go through Burp to the target on purpose, so you can see them in Proxy/Logger history.)
+  go through Burp to the target on purpose, so you can see them in Burp's **Logger**.)
 - The AI's answer is shown as plain text (HTML-escaped) and can be wrong — treat it as a lead, and confirm
   findings yourself.
 - Using a cloud provider sends finding data to that third party and spends your own account's credits. For

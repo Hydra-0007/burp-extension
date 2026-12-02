@@ -15,11 +15,15 @@ import com.owasphelper.util.Html;
 import com.owasphelper.util.Http;
 import com.owasphelper.util.Json;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The AI-assistant tasks beyond the single "explain this finding" reply:
@@ -92,24 +96,56 @@ public final class AiTasks {
                 ? "No reason given." : reason.strip());
     }
 
-    private static Verdict toVerdict(String verdict) {
+    /** Words that flip the verdict word after them: "not real", "isn't a false positive", "unlikely to be real". */
+    private static final Set<String> VERDICT_NEGATORS =
+            Set.of("not", "no", "never", "isnt", "arent", "wasnt", "doesnt", "unlikely");
+
+    /**
+     * Maps the model's verdict text to a {@link Verdict}. The prompt asks for "real", "false_positive" or
+     * "uncertain", and those map directly. Free text is read from its first verdict word: "false" or "fp" means
+     * a false positive, and "real", "true", "tp" or "positive" means a real issue. A negator up to three words
+     * before it, in the same clause, flips the reading, so "not real" and "not a true positive" are false
+     * positives and "not a false positive" is real. Text with no verdict word is uncertain.
+     */
+    static Verdict toVerdict(String verdict) {
         if (verdict == null) {
             return Verdict.UNCERTAIN;
         }
-        String v = verdict.strip();
-        // "false" is only a false-positive verdict when it is not negated: "not a false positive" and
-        // "real, not false" are real. Check the negation before the plain "false" test.
-        boolean mentionsFalse = v.contains("false") || v.startsWith("fp");
-        boolean negatesFalse = v.contains("not ") || v.contains("n't") || v.contains("no false");
-        boolean mentionsReal = v.startsWith("real") || v.startsWith("true") || v.equals("tp")
-                || v.contains("true positive") || v.startsWith("likely real");
-        if (mentionsFalse && !negatesFalse) {
-            return Verdict.LIKELY_FALSE_POSITIVE;
-        }
-        if (mentionsReal || v.contains("real") || v.contains("positive")) {
-            return Verdict.LIKELY_REAL;
+        String text = verdict.toLowerCase(Locale.ROOT).replaceAll("['\u2019]", ""); // "isn't" -> "isnt"
+        // Clause by clause, so the "no" in "no, it's real" doesn't flip the verdict in the next clause.
+        for (String clause : text.split("[,;:.!?()]")) {
+            String[] words = clause.trim().split("[^a-z0-9]+"); // "false_positive" -> [false, positive]
+            for (int i = 0; i < words.length; i++) {
+                Boolean real = verdictWord(words[i]);
+                if (real == null) {
+                    continue;
+                }
+                for (int j = Math.max(0, i - 3); j < i; j++) {
+                    if (VERDICT_NEGATORS.contains(words[j])) {
+                        real = !real;
+                        break;
+                    }
+                }
+                return real ? Verdict.LIKELY_REAL : Verdict.LIKELY_FALSE_POSITIVE;
+            }
         }
         return Verdict.UNCERTAIN;
+    }
+
+    /** TRUE for a word that names a real issue, FALSE for one that names a false positive, null otherwise. */
+    private static Boolean verdictWord(String word) {
+        switch (word) {
+            case "real":
+            case "true":
+            case "tp":
+            case "positive":
+                return Boolean.TRUE;
+            case "false":
+            case "fp":
+                return Boolean.FALSE;
+            default:
+                return null;
+        }
     }
 
     // ---- points 2 and 3: discover issues and logic-flaw leads from one exchange ----
@@ -345,8 +381,9 @@ public final class AiTasks {
      * Any header line in {@code aiRequest} whose value is the redaction marker is replaced with that
      * header's value from the original request.
      *
-     * <p>Only headers are restored. A redacted or truncated body cannot be reconstructed, so the caller
-     * should warn the user to check the body before sending.</p>
+     * <p>Only headers are restored here; {@link #restoreRedactedValues} also restores redacted query-string
+     * values. A redacted or truncated body cannot be reconstructed, so the caller should warn the user to
+     * check the body before sending.</p>
      */
     public static String restoreRedactedHeaders(String aiRequest, HttpRequestResponse original) {
         if (aiRequest == null || aiRequest.isBlank() || original == null) {
@@ -398,6 +435,93 @@ public final class AiTasks {
             }
         }
         return out.toString();
+    }
+
+    /**
+     * Puts back every value the AI only saw as {@code [redacted]} that can be recovered from the original
+     * request: header values ({@link #restoreRedactedHeaders}) and query-string values in the request line
+     * ({@link #restoreRedactedQuery}). Call it before sending an AI-built request or opening it in Repeater.
+     */
+    public static String restoreRedactedValues(String aiRequest, HttpRequestResponse original) {
+        String restored = restoreRedactedHeaders(aiRequest, original);
+        String originalRequest;
+        try {
+            originalRequest = original == null || original.request() == null ? null : original.request().toString();
+        } catch (RuntimeException e) {
+            return restored; // the original request can't be read, so headers are all that can be restored
+        }
+        return restoreRedactedQuery(restored, originalRequest);
+    }
+
+    /**
+     * Puts real query-string values back into the request line of a raw request the AI produced. The redactor
+     * replaces sensitive query values with {@code [redacted]} (for example {@code ?api_key=[redacted]}), so a
+     * test sent as-is would run without the key and could look like a false negative. Each such value gets
+     * the original request's value for the same parameter name, in order when a name repeats. A parameter the
+     * original request didn't have is left as the AI wrote it, and nothing after the request line changes.
+     *
+     * @param aiRequest       the raw request the AI wrote
+     * @param originalRequest the original raw request; its request line supplies the real values
+     */
+    static String restoreRedactedQuery(String aiRequest, String originalRequest) {
+        String originalLine = firstLine(originalRequest);
+        int[] originalQuery = queryBounds(originalLine);
+        String aiLine = firstLine(aiRequest);
+        int[] aiQuery = queryBounds(aiLine);
+        if (originalQuery == null || aiQuery == null) {
+            return aiRequest;
+        }
+        Map<String, Deque<String>> realValues = new HashMap<>();
+        for (String pair : originalLine.substring(originalQuery[0], originalQuery[1]).split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0) {
+                realValues.computeIfAbsent(pair.substring(0, eq), k -> new ArrayDeque<>()).add(pair.substring(eq + 1));
+            }
+        }
+        String[] pairs = aiLine.substring(aiQuery[0], aiQuery[1]).split("&", -1);
+        boolean changed = false;
+        for (int i = 0; i < pairs.length; i++) {
+            int eq = pairs[i].indexOf('=');
+            Deque<String> values = eq > 0 ? realValues.get(pairs[i].substring(0, eq)) : null;
+            if (values != null && !values.isEmpty() && isRedactionMarker(pairs[i].substring(eq + 1))) {
+                pairs[i] = pairs[i].substring(0, eq + 1) + values.poll();
+                changed = true;
+            }
+        }
+        if (!changed) {
+            return aiRequest;
+        }
+        return aiLine.substring(0, aiQuery[0]) + String.join("&", pairs) + aiLine.substring(aiQuery[1])
+                + aiRequest.substring(aiLine.length());
+    }
+
+    /** The redaction marker as the redactor writes it, or as the AI may have URL-encoded it. */
+    private static boolean isRedactionMarker(String value) {
+        return "[redacted]".equals(value) || "%5Bredacted%5D".equalsIgnoreCase(value);
+    }
+
+    /** The text before the first line break, without a trailing CR; "" for null. */
+    private static String firstLine(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        int nl = raw.indexOf('\n');
+        String line = nl < 0 ? raw : raw.substring(0, nl);
+        return line.endsWith("\r") ? line.substring(0, line.length() - 1) : line;
+    }
+
+    /**
+     * Where the query string sits in a request line such as {@code GET /p?a=1 HTTP/1.1}, as {start, end}, or
+     * null if there is none. It runs from after the first {@code ?} to the next space, the same span the
+     * redactor redacts.
+     */
+    private static int[] queryBounds(String requestLine) {
+        int q = requestLine.indexOf('?');
+        if (q < 0) {
+            return null;
+        }
+        int end = requestLine.indexOf(' ', q);
+        return new int[]{q + 1, end < 0 ? requestLine.length() : end};
     }
 
     // ---- shared prompt helpers ----
