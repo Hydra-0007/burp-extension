@@ -12,6 +12,9 @@ import com.owasphelper.ai.ChatMessage;
 import com.owasphelper.model.OwaspCategory;
 import com.owasphelper.model.OwaspFinding;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
@@ -46,6 +49,8 @@ public final class FindingStore {
     static final String EVIDENCE_PREFIX = "evidence-";
     /** One per finding row: the saved AI Chat conversation for that finding, keyed by the same id. */
     static final String CHAT_PREFIX = "chat-";
+    /** One per false-positive mark, keyed by the finding's signature so a returning finding matches it. */
+    static final String FP_PREFIX = "fp-";
     /** Bump when the saved fields change incompatibly. Findings saved by a newer version are skipped, not deleted. */
     static final int FORMAT = 1;
     private static final long CLOSE_TIMEOUT_SECONDS = 15;
@@ -65,6 +70,9 @@ public final class FindingStore {
     private static final String K_RESPONSE_MARKERS = "responseMarkers";
     private static final String K_CHAT_ROLES = "chatRoles";
     private static final String K_CHAT_TEXTS = "chatTexts";
+    private static final String K_FP_SIGNATURE = "fpSignature";
+    private static final String K_FP_REASON = "fpReason";
+    private static final String K_FP_MARKED = "fpMarked";
 
     private final PersistedObject data;
     private final Logging logging;
@@ -175,6 +183,35 @@ public final class FindingStore {
         return turns;
     }
 
+    /**
+     * Every false-positive mark saved in the project. Reads the project on the calling thread. A mark that
+     * can't be read is skipped and left in place.
+     */
+    public List<FalsePositive> loadFalsePositives() {
+        List<FalsePositive> marks = new ArrayList<>();
+        if (data == null) {
+            return marks;
+        }
+        try {
+            for (String key : new ArrayList<>(data.childObjectKeys())) {
+                if (!key.startsWith(FP_PREFIX)) {
+                    continue;
+                }
+                try {
+                    FalsePositive fp = readFalsePositive(data.getChildObject(key));
+                    if (fp != null) {
+                        marks.add(fp);
+                    }
+                } catch (RuntimeException e) {
+                    // skip an unreadable mark
+                }
+            }
+        } catch (RuntimeException | LinkageError e) {
+            log("OWASP Top 10 Helper could not read the false-positive marks saved in the project: " + e);
+        }
+        return marks;
+    }
+
     /** The request and response saved with a finding, or null. Reads the project on the calling thread. */
     public HttpRequestResponse loadEvidence(String id) {
         if (data == null || id == null) {
@@ -259,7 +296,53 @@ public final class FindingStore {
         });
     }
 
-    /** Deletes every saved finding and its request and response. Runs in the background. */
+    /** Saves a false-positive mark, replacing one with the same signature. Runs in the background. */
+    public void saveFalsePositive(FalsePositive fp) {
+        if (fp == null || fp.signature() == null || fp.signature().isEmpty()) {
+            return;
+        }
+        submit(() -> {
+            PersistedObject r = PersistedObject.persistedObject();
+            r.setInteger(K_FORMAT, FORMAT);
+            r.setString(K_FP_SIGNATURE, fp.signature());
+            r.setString(K_FP_REASON, orEmpty(fp.reason()));
+            r.setString(K_FP_MARKED, (fp.markedAt() == null ? OffsetDateTime.now() : fp.markedAt()).toString());
+            r.setString(K_HOST, orEmpty(fp.host()));
+            r.setString(K_URL, orEmpty(fp.url()));
+            r.setString(K_NAME, orEmpty(fp.name()));
+            data.setChildObject(fpKey(fp.signature()), r);
+        });
+    }
+
+    /** Deletes one false-positive mark by its signature. Runs in the background. */
+    public void deleteFalsePositive(String signature) {
+        if (signature == null || signature.isEmpty()) {
+            return;
+        }
+        submit(() -> {
+            String key = fpKey(signature);
+            if (data.childObjectKeys().contains(key)) {
+                data.deleteChildObject(key);
+            }
+        });
+    }
+
+    /** Deletes every false-positive mark. Runs in the background. Used only when the user opts in on Clear. */
+    public void deleteAllFalsePositives() {
+        submit(() -> {
+            for (String key : new ArrayList<>(data.childObjectKeys())) {
+                if (key.startsWith(FP_PREFIX)) {
+                    data.deleteChildObject(key);
+                }
+            }
+        });
+    }
+
+    /**
+     * Deletes every saved finding and its request and response. Runs in the background. False-positive marks
+     * are left in place on purpose, so a later scan doesn't re-list findings the user already dismissed;
+     * {@link #deleteAllFalsePositives()} forgets them when the user asks.
+     */
     public void deleteAll() {
         submit(() -> {
             for (String key : new ArrayList<>(data.childObjectKeys())) {
@@ -338,6 +421,36 @@ public final class FindingStore {
         r.setString(K_REQUEST_MARKERS, markersText(f.requestMarkers()));
         r.setString(K_RESPONSE_MARKERS, markersText(f.responseMarkers()));
         return r;
+    }
+
+    /** The false-positive mark saved in {@code r}, or null if its signature or format is missing or unknown. */
+    private static FalsePositive readFalsePositive(PersistedObject r) {
+        if (r == null) {
+            return null;
+        }
+        Integer format = r.getInteger(K_FORMAT);
+        String signature = r.getString(K_FP_SIGNATURE);
+        if (format == null || format > FORMAT || signature == null || signature.isEmpty()) {
+            return null;
+        }
+        OffsetDateTime marked = time(r.getString(K_FP_MARKED));
+        return new FalsePositive(signature, orEmpty(r.getString(K_FP_REASON)),
+                marked == null ? OffsetDateTime.now() : marked,
+                orEmpty(r.getString(K_HOST)), orEmpty(r.getString(K_URL)), orEmpty(r.getString(K_NAME)));
+    }
+
+    /** A project key for a mark: a fixed-length hash of its signature, so any issue name is a valid key. */
+    private static String fpKey(String signature) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(signature.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(FP_PREFIX.length() + 64).append(FP_PREFIX);
+            for (byte b : hash) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (NoSuchAlgorithmException e) {
+            return FP_PREFIX + Integer.toHexString(signature.hashCode()); // SHA-256 is always present in practice
+        }
     }
 
     /** The finding saved in {@code r}, or null if a required field is missing or unknown. */

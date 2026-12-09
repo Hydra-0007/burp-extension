@@ -17,6 +17,7 @@ import burp.api.montoya.scanner.audit.issues.AuditIssue;
 
 import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
+import com.owasphelper.scan.AccessControl;
 import com.owasphelper.scan.CheckToggle;
 import com.owasphelper.scan.Checks;
 import com.owasphelper.scan.OwaspPassiveScanCheck;
@@ -225,11 +226,68 @@ public class RunChecks {
         check("disabled check is skipped", countName(cookieOff, "Cookie without") == 0);
         check("other checks still run when one is disabled", countName(cookieOff, "Missing ") >= 1);
 
+        accessControlChecks();
+
         System.out.println();
         System.out.println("RESULTS: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
             System.exit(1);
         }
+    }
+
+    // ---- two-user access-control check ----
+
+    private static void accessControlChecks() {
+        String alice = "{\"orderId\":1042,\"user\":\"alice\",\"total\":\"$149.99\",\"address\":\"12 Oak St\"}";
+
+        // assess(): the three outcomes plus the "blocked" and "different" cases that produce nothing.
+        check("access: identical 2xx -> CONFIRMED",
+                AccessControl.assess(aResp(200, alice), aResp(200, alice)) == AccessControl.Result.CONFIRMED);
+        check("access: 403 -> NONE",
+                AccessControl.assess(aResp(200, alice), aResp(403, "no")) == AccessControl.Result.NONE);
+        check("access: 'access denied' body -> NONE", AccessControl.assess(aResp(200, alice),
+                aResp(200, "Access denied, please log in")) == AccessControl.Result.NONE);
+        check("access: different content -> NONE", AccessControl.assess(aResp(200, alice),
+                aResp(200, "{\"orderId\":7,\"user\":\"bob\"}")) == AccessControl.Result.NONE);
+        check("access: near-identical length -> POSSIBLE", AccessControl.assess(
+                aResp(200, alice + " tokenAAAAAAAAAA"), aResp(200, alice + " tokenBBBBBBBBBB"))
+                == AccessControl.Result.POSSIBLE);
+        check("access: tiny identical body -> NONE",
+                AccessControl.assess(aResp(200, "ok"), aResp(200, "ok")) == AccessControl.Result.NONE);
+        check("access: candidate 500 -> NONE",
+                AccessControl.assess(aResp(200, alice), aResp(500, alice)) == AccessControl.Result.NONE);
+
+        // isReadOnlyMethod()
+        check("access: GET read-only", AccessControl.isReadOnlyMethod("get"));
+        check("access: POST not read-only", !AccessControl.isReadOnlyMethod("POST"));
+        check("access: null method not read-only", !AccessControl.isReadOnlyMethod(null));
+        check("access: SecondUser empty", new AccessControl.SecondUser(" ", "").isEmpty());
+        check("access: SecondUser non-empty", !new AccessControl.SecondUser("session=x", "").isEmpty());
+
+        // finding(): category, severity, confidence, tag, and no response body leaking into the text.
+        HttpResponse leaky = aResp(200, "{\"secret\":\"TOPSECRET-DATA-9\"}");
+        OwaspFinding confirmed = AccessControl.finding(false, AccessControl.Result.CONFIRMED, leaky, leaky);
+        check("access: bypass is A01 Broken Access Control",
+                confirmed.category().name().equals("BROKEN_ACCESS_CONTROL"));
+        check("access: confirmed HIGH/FIRM", confirmed.severity().name().equals("HIGH")
+                && confirmed.confidence().name().equals("FIRM"));
+        check("access: finding tagged [access check]", confirmed.name().startsWith("[access check]"));
+        check("access: endpoint-specific", confirmed.endpointSpecific());
+        check("access: body not leaked into detail", !confirmed.detail().contains("TOPSECRET-DATA-9"));
+        OwaspFinding possible = AccessControl.finding(true, AccessControl.Result.POSSIBLE, leaky, leaky);
+        check("access: missing-auth is A07 Authentication Failures",
+                possible.category().name().equals("AUTHENTICATION_FAILURES"));
+        check("access: possible MEDIUM/TENTATIVE", possible.severity().name().equals("MEDIUM")
+                && possible.confidence().name().equals("TENTATIVE"));
+    }
+
+    /** A response with just the fields {@link AccessControl} reads: status and body. */
+    private static HttpResponse aResp(int status, String body) {
+        Map<String, Object> v = new HashMap<>();
+        v.put("statusCode", (short) status);
+        v.put("bodyToString", body);
+        v.put("headers", List.of());
+        return make(HttpResponse.class, v);
     }
 
     // ---- assertions ----

@@ -30,6 +30,11 @@ public final class OwaspPassiveScanCheck {
     private final Logging logging;
     private final Supplier<OwaspEdition> edition;
     private final CheckToggle toggle;
+    /**
+     * Keeps findings the user marked a false positive out of Burp's Issues list on later scans; null runs
+     * no suppression. Set after construction by the dashboard, read on scanner threads, so it is volatile.
+     */
+    private volatile FalsePositiveFilter falsePositiveFilter;
 
     public OwaspPassiveScanCheck(List<Check> checks, FindingListener listener, Logging logging,
                                  Supplier<OwaspEdition> edition) {
@@ -47,6 +52,11 @@ public final class OwaspPassiveScanCheck {
         this.logging = logging;
         this.edition = edition;
         this.toggle = toggle;
+    }
+
+    /** Sets the filter that keeps user-marked false positives out of Burp's Issues list. */
+    public void setFalsePositiveFilter(FalsePositiveFilter filter) {
+        this.falsePositiveFilter = filter;
     }
 
     public String checkName() {
@@ -118,7 +128,10 @@ public final class OwaspPassiveScanCheck {
                     if (f.requestMarkers() != null && !f.requestMarkers().isEmpty()) {
                         evidence = evidence.withRequestMarkers(f.requestMarkers());
                     }
-                    if (issues != null) {
+                    // The dashboard always hears about the finding (so it can list it, even if hidden); only
+                    // Burp's Issues list skips a finding the user marked a false positive.
+                    FalsePositiveFilter fp = falsePositiveFilter;
+                    if (issues != null && (fp == null || !fp.isSuppressed(f, ctx.host, ctx.url))) {
                         issues.accept(f, ctx.url, evidence);
                     }
                     if (listener != null) {
