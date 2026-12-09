@@ -157,6 +157,11 @@ public final class DashboardTab implements FindingListener {
     private final JMenuItem aiSendRequest = new JMenuItem("Send AI test request to Repeater");
     /** True while a whole-list AI task (review or discovery) runs, so two don't overlap. */
     private final AtomicBoolean aiTaskRunning = new AtomicBoolean();
+    /**
+     * The leads-per-request number last chosen in the "Find issues in captured traffic" dialog, offered again
+     * next time. In memory only, so it is back to the default when the extension reloads. EDT only.
+     */
+    private int discoverMaxLeads = AiTasks.DEFAULT_MAX_LEADS;
     private final JButton scanCapturedButton = new JButton("Scan captured traffic");
     private final JButton crawlScanButton = new JButton("Crawl & scan site...");
     private final JButton checksButton = new JButton("Checks...");
@@ -1297,11 +1302,16 @@ public final class DashboardTab implements FindingListener {
             return;
         }
         JCheckBox inScopeOnlyBox = new JCheckBox("Only requests in Burp's target scope", true);
+        // Asked every run, starting from the last choice, so the number can be changed each time.
+        JSpinner maxLeadsField = new JSpinner(new SpinnerNumberModel(discoverMaxLeads, 1, AiTasks.MAX_LEADS_LIMIT, 1));
         Object[] message = {
                 "Send captured requests to your AI provider (local Ollama by default) to look for issues the",
                 "fixed checks miss, including possible logic/access-control flaws. Up to " + AI_DISCOVER_LIMIT
                         + " requests are sent,",
                 "one at a time, so this can be slow. Leads are added to the list tagged [AI] and marked tentative.",
+                " ",
+                labeled("Max leads to keep per request (1-" + AiTasks.MAX_LEADS_LIMIT + "):", maxLeadsField),
+                "On a local model, raise Max tokens in AI settings if you allow many, so long replies aren't cut off.",
                 " ",
                 inScopeOnlyBox
         };
@@ -1309,6 +1319,13 @@ public final class DashboardTab implements FindingListener {
                 JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE) != JOptionPane.OK_OPTION) {
             return;
         }
+        try {
+            maxLeadsField.commitEdit(); // a number typed but not yet committed still counts
+        } catch (java.text.ParseException ex) {
+            // not a whole number from 1 to the limit: the spinner keeps its last valid value
+        }
+        final int maxLeads = (Integer) maxLeadsField.getValue();
+        discoverMaxLeads = maxLeads;
         if (!aiTaskRunning.compareAndSet(false, true)) {
             JOptionPane.showMessageDialog(dialogParent(), "An AI task is already running. Wait for it to finish.",
                     "AI find issues", JOptionPane.INFORMATION_MESSAGE);
@@ -1346,7 +1363,7 @@ public final class DashboardTab implements FindingListener {
                             JOptionPane.INFORMATION_MESSAGE);
                     return;
                 }
-                runDiscovery(items, "captured request" + (items.size() == 1 ? "" : "s"));
+                runDiscovery(items, "captured request" + (items.size() == 1 ? "" : "s"), maxLeads);
             }
         }.execute();
     }
@@ -1370,7 +1387,7 @@ public final class DashboardTab implements FindingListener {
         List<HttpRequestResponse> items = requests.size() > AI_DISCOVER_LIMIT
                 ? new ArrayList<>(requests.subList(0, AI_DISCOVER_LIMIT))
                 : new ArrayList<>(requests);
-        runDiscovery(items, "selected request" + (items.size() == 1 ? "" : "s"));
+        runDiscovery(items, "selected request" + (items.size() == 1 ? "" : "s"), AiTasks.DEFAULT_MAX_LEADS);
     }
 
     /**
@@ -1617,20 +1634,23 @@ public final class DashboardTab implements FindingListener {
     }
 
     /**
-     * Shared AI discovery run for "find issues in captured traffic" and the right-click "analyze request".
+     * Shared AI discovery run for "find issues in captured traffic" and the right-click "analyze request",
+     * keeping at most {@code maxLeads} leads from each request.
      * Precondition: {@link #aiTaskRunning} is already set true by the caller; this clears it when finished.
      * Call on the EDT.
      */
-    private void runDiscovery(List<HttpRequestResponse> items, String source) {
+    private void runDiscovery(List<HttpRequestResponse> items, String source, int maxLeads) {
         final AiSettings.Snapshot cfg = aiSettings.snapshot();
         final AtomicInteger added = new AtomicInteger();
         final List<String> foundIssues = Collections.synchronizedList(new ArrayList<>());
+        final String perRequest = "up to " + maxLeads + " lead" + (maxLeads == 1 ? "" : "s") + " per request";
         detailTabs.setSelectedComponent(aiScroll);
         aiOutput.setText(wrapHtml("<p><i>Analyzing " + items.size() + " " + source + " with "
-                + Html.escape(cfg.model()) + "&hellip;</i></p>"));
+                + Html.escape(cfg.model()) + ", keeping " + perRequest + "&hellip;</i></p>"));
         aiOutput.setCaretPosition(0);
         setScanStatus("AI analysis: 0 of " + items.size() + "...");
-        logActivity("AI analysis started: " + items.size() + " " + source + " sent to " + cfg.model() + ".");
+        logActivity("AI analysis started: " + items.size() + " " + source + " sent to " + cfg.model() + ", "
+                + perRequest + ".");
         SwingWorker<Void, Void> discoveryWorker = new SwingWorker<>() {
             int errors;
 
@@ -1642,7 +1662,7 @@ public final class DashboardTab implements FindingListener {
                         break; // the extension is unloading or the user cancelled
                     }
                     try {
-                        for (AiTasks.Lead lead : AiTasks.discover(cfg, rr)) {
+                        for (AiTasks.Lead lead : AiTasks.discover(cfg, rr, maxLeads)) {
                             OwaspFinding finding = AiTasks.toFinding(lead, rr);
                             onFinding(finding, hostOf(rr), urlOf(rr), rr);
                             foundIssues.add(finding.name());
