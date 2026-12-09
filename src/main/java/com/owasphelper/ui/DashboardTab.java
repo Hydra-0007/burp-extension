@@ -33,6 +33,7 @@ import com.owasphelper.settings.EditionSetting;
 import com.owasphelper.store.FalsePositive;
 import com.owasphelper.store.FindingStore;
 import com.owasphelper.store.SavedFinding;
+import com.owasphelper.store.ScopeState;
 import com.owasphelper.util.Html;
 
 import javax.swing.BorderFactory;
@@ -90,6 +91,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -154,6 +156,10 @@ public final class DashboardTab implements FindingListener {
     /** Most captured in-scope items the scope analysis reads; {@link AttackSurface} then caps endpoints. */
     private static final int SCOPE_TRAFFIC_LIMIT = 400;
     private static final int SCOPE_MAX_ENDPOINTS = 150;
+    /** The representative captured exchange per endpoint label from the last scope analysis, for drill-down. */
+    private Map<String, HttpRequestResponse> scopeRepresentatives = Map.of();
+    /** Endpoint keys from the last scope analysis, to flag what's new on the next run (this session only). */
+    private final Set<String> scopePreviousKeys = new HashSet<>();
     private final ActivityLog activityLog = new ActivityLog();
     private final HttpRequestEditor requestViewer;
     private final HttpResponseEditor responseViewer;
@@ -193,7 +199,7 @@ public final class DashboardTab implements FindingListener {
     private final JLabel scanStatus = new JLabel(" ");
     private final JButton cancelAiButton = new JButton("Cancel task");
     /** The running whole-list AI task (review or discovery), so the Cancel button can stop it. */
-    private volatile SwingWorker<Void, Void> aiTaskWorker;
+    private volatile SwingWorker<?, ?> aiTaskWorker;
     /** Runs the on-demand scans; set by {@link #enableScanning} once the checks exist. */
     private WebsiteScanner webScanner;
     /** Per-check on/off settings and the ids offered in the "Checks..." dialog; set by {@link #enableCheckConfig}. */
@@ -746,9 +752,12 @@ public final class DashboardTab implements FindingListener {
         seedField.setToolTipText("The URL to start the crawl from, for example https://target.example.com/");
         useCaptured.addActionListener(e -> seedField.setEnabled(false));
         crawlFirst.addActionListener(e -> seedField.setEnabled(true));
+        JCheckBox deepBox = new JCheckBox("Deep analysis: analyse each area separately then combine "
+                + "(more AI calls, slower; better for big sites)", false);
         List<Object> message = new ArrayList<>();
         message.add("Analyse the in-scope captured traffic with your AI provider to map the site and suggest");
-        message.add("what to test. Only the shape (endpoints, parameter names, tech) is sent, never values.");
+        message.add("what to test. Only the shape (endpoints, parameter names and types, tech) is sent, never "
+                + "values.");
         message.add(" ");
         message.add(useCaptured);
         message.add(crawlFirst);
@@ -756,6 +765,8 @@ public final class DashboardTab implements FindingListener {
             message.add("(Crawl needs Burp Professional's scanner; Burp Community has none.)");
         }
         message.add(labeled("Start URL for crawl:", seedField));
+        message.add(" ");
+        message.add(deepBox);
         if (JOptionPane.showConfirmDialog(dialogParent(), message.toArray(), "AI Scope analysis",
                 JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE) != JOptionPane.OK_OPTION) {
             return;
@@ -767,11 +778,12 @@ public final class DashboardTab implements FindingListener {
                     JOptionPane.WARNING_MESSAGE);
             return;
         }
+        final boolean deep = deepBox.isSelected();
         scopePanel.setModel(aiSettings.snapshot().model());
         scopePanel.setAnalyzing(true);
         detailTabs.setSelectedComponent(scopePanel.uiComponent());
         if (!crawl) {
-            startScopeAnalyze();
+            startScopeAnalyze(deep);
             return;
         }
         scopePanel.setStatus("Crawling " + seedUrl + "...");
@@ -792,41 +804,79 @@ public final class DashboardTab implements FindingListener {
                 });
                 logActivity(m);
             }
-        }, () -> SwingUtilities.invokeLater(this::startScopeAnalyze));
+        }, () -> SwingUtilities.invokeLater(() -> startScopeAnalyze(deep)));
     }
 
-    /** Reads the in-scope traffic, builds the attack-surface summary, and asks the AI for a report. EDT. */
-    private void startScopeAnalyze() {
+    /**
+     * Reads the in-scope traffic, builds the attack-surface map, and asks the AI for a report: one call over
+     * the whole summary, or (deep) one call per functional area then a synthesis. Guarded by
+     * {@link #aiTaskRunning} so it can't overlap another AI task and can be cancelled. EDT.
+     */
+    private void startScopeAnalyze(boolean deep) {
+        if (!aiTaskRunning.compareAndSet(false, true)) {
+            scopePanel.setAnalyzing(false);
+            JOptionPane.showMessageDialog(dialogParent(), "An AI task is already running. Wait for it to finish.",
+                    "AI Scope", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
         final AiSettings.Snapshot cfg = aiSettings.snapshot();
         scopePanel.setAnalyzing(true);
         scopePanel.setStatus("Reading captured traffic and asking " + cfg.model() + "...");
-        logActivity("AI scope analysis started (model " + cfg.model() + ").");
-        new SwingWorker<String[], Void>() {
+        logActivity("AI scope analysis started (" + (deep ? "deep, " : "") + "model " + cfg.model() + ").");
+        SwingWorker<AttackSurface.Surface, Void> analyzeWorker = new SwingWorker<>() {
+            String reportBody;
+
             @Override
-            protected String[] doInBackground() throws AiException {
+            protected AttackSurface.Surface doInBackground() throws AiException {
                 List<HttpRequestResponse> items = webScanner.capturedTraffic(true, SCOPE_TRAFFIC_LIMIT);
                 if (items.isEmpty()) {
                     return null; // nothing captured in scope
                 }
-                String summary = AttackSurface.summarize(items, SCOPE_MAX_ENDPOINTS);
-                String report = AiTasks.analyzeScope(cfg, summary);
-                return new String[]{report, summary};
+                AttackSurface.Surface surface = AttackSurface.analyze(items, SCOPE_MAX_ENDPOINTS);
+                if (deep && surface.areaSummaries().size() > 1) {
+                    List<String> notes = new ArrayList<>();
+                    int total = surface.areaSummaries().size();
+                    int done = 0;
+                    for (Map.Entry<String, String> area : surface.areaSummaries().entrySet()) {
+                        if (unloaded || isCancelled()) {
+                            break;
+                        }
+                        final int n = ++done;
+                        SwingUtilities.invokeLater(() -> scopePanel.setStatus("Deep analysis: area " + n + " of "
+                                + total + " (" + cfg.model() + ")..."));
+                        notes.add(AiTasks.analyzeScopeArea(cfg, area.getKey(), area.getValue()));
+                    }
+                    SwingUtilities.invokeLater(() -> scopePanel.setStatus("Combining the area notes..."));
+                    reportBody = AiTasks.synthesizeScope(cfg, notes);
+                } else {
+                    reportBody = AiTasks.analyzeScope(cfg, surface.summary());
+                }
+                return surface;
             }
 
             @Override
             protected void done() {
+                aiTaskRunning.set(false);
+                finishAiTask();
                 scopePanel.setAnalyzing(false);
                 try {
-                    String[] result = get();
-                    if (result == null) {
+                    AttackSurface.Surface surface = get();
+                    if (surface == null) {
                         scopePanel.setStatus(" ");
                         scopePanel.showReportError("No in-scope traffic captured. Browse the target through Burp "
                                 + "(or use the crawl option), then analyse.");
                         return;
                     }
-                    scopePanel.showReport(result[0], result[1]);
+                    scopeRepresentatives = surface.representatives();
+                    String newNote = newEndpointNote(surface.endpointKeys());
+                    scopePreviousKeys.clear();
+                    scopePreviousKeys.addAll(surface.endpointKeys());
+                    scopePanel.showAnalysis(reportBody, surface.summary(), surface.endpointLabels(), newNote);
                     scopePanel.setStatus("Scope analysis complete.");
                     logActivity("AI scope analysis complete (model " + cfg.model() + ").");
+                } catch (CancellationException ex) {
+                    scopePanel.setStatus("Scope analysis cancelled.");
+                    logActivity("AI scope analysis cancelled.");
                 } catch (InterruptedException ex) {
                     Thread.currentThread().interrupt();
                 } catch (ExecutionException ex) {
@@ -836,7 +886,28 @@ public final class DashboardTab implements FindingListener {
                     logActivity("AI scope analysis failed: " + msg);
                 }
             }
-        }.execute();
+        };
+        startAiTask(analyzeWorker);
+        analyzeWorker.execute();
+    }
+
+    /** A "what's new" line listing endpoints seen now but not in the previous run, or "" on the first run. */
+    private String newEndpointNote(Set<String> currentKeys) {
+        if (scopePreviousKeys.isEmpty()) {
+            return "";
+        }
+        List<String> added = new ArrayList<>();
+        for (String key : currentKeys) {
+            if (!scopePreviousKeys.contains(key)) {
+                added.add(key);
+            }
+        }
+        if (added.isEmpty()) {
+            return "New since last analysis: none.";
+        }
+        int shown = Math.min(added.size(), 15);
+        String list = String.join(", ", added.subList(0, shown)) + (added.size() > shown ? ", \u2026" : "");
+        return "New since last analysis (" + added.size() + "): " + list;
     }
 
     /** Records one background action in the Activity log tab. Safe to call from any thread. */
@@ -849,7 +920,7 @@ public final class DashboardTab implements FindingListener {
      * between items and an interrupt also aborts the request in flight, so it stops within one item.
      */
     private void cancelAiTask() {
-        SwingWorker<Void, Void> worker = aiTaskWorker;
+        SwingWorker<?, ?> worker = aiTaskWorker;
         if (worker != null && !worker.isDone()) {
             worker.cancel(true);
             setScanStatus("Cancelling the AI task...");
@@ -858,7 +929,7 @@ public final class DashboardTab implements FindingListener {
     }
 
     /** Marks a whole-list AI task as running: remembers it for Cancel and shows the Cancel button. */
-    private void startAiTask(SwingWorker<Void, Void> worker) {
+    private void startAiTask(SwingWorker<?, ?> worker) {
         aiTaskWorker = worker;
         SwingUtilities.invokeLater(() -> cancelAiButton.setVisible(true));
     }
@@ -917,6 +988,11 @@ public final class DashboardTab implements FindingListener {
             model.addAll(rows);
             updateSummary();
         });
+        // Restore the last AI Scope report and chat (Burp Pro), so they return when the project reopens.
+        ScopeState scope = store.loadScope();
+        if (scope != null) {
+            SwingUtilities.invokeLater(() -> scopePanel.restoreSaved(scope.report(), scope.summary(), scope.chat()));
+        }
         return byKey.size();
     }
 
@@ -2677,7 +2753,7 @@ public final class DashboardTab implements FindingListener {
         if (worker != null) {
             worker.cancel(true);
         }
-        SwingWorker<Void, Void> task = aiTaskWorker;
+        SwingWorker<?, ?> task = aiTaskWorker;
         if (task != null) {
             task.cancel(true);
         }
@@ -2938,6 +3014,22 @@ public final class DashboardTab implements FindingListener {
         @Override
         public void analyzeScope() {
             DashboardTab.this.analyzeScope();
+        }
+
+        @Override
+        public void persistScope(String report, String summary, List<ChatMessage> chat) {
+            store.saveScope(report, summary, chat);
+        }
+
+        @Override
+        public HttpRequestResponse evidenceForEndpoint(String label) {
+            return scopeRepresentatives.get(label);
+        }
+
+        @Override
+        public void sendScopeRequestToRepeater(Supplier<HttpRequestResponse> loader, String rawRequest,
+                                               String tabName) {
+            sendChatRequestToRepeater(loader, rawRequest, tabName);
         }
     }
 

@@ -344,6 +344,41 @@ public class RunChecks {
         check("scope: query VALUE not leaked", !s.contains("secretval"));
         check("scope: cookie VALUE not leaked", !s.contains("TOPSECRET"));
         check("scope: empty traffic explained", AttackSurface.summarize(List.of(), 150).contains("No endpoints"));
+
+        // Parameter value TYPES (not values) are annotated.
+        HttpRequestResponse typed = rr(
+                req("GET", "https://ex.com/p?uid=42&email=a@b.com&flag=true&token=eyJaa.eyJbb.cc", "ex.com", true,
+                        List.of()),
+                resp(200, List.of(h("Content-Type", "text/html")), "<html></html>"));
+        String ts = AttackSurface.summarize(List.of(typed), 150);
+        check("scope: numeric type", ts.contains("uid:numeric"));
+        check("scope: email type", ts.contains("email:email"));
+        check("scope: bool type", ts.contains("flag:bool"));
+        check("scope: jwt type", ts.contains("token:jwt"));
+
+        // Behaviour signals: CORS, GraphQL, API version, reflected input.
+        HttpRequestResponse signals = rr(
+                req("POST", "https://ex.com/api/v2/graphql?q=reflectme123", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "application/json"), h("Access-Control-Allow-Origin", "*")),
+                        "{\"echo\":\"reflectme123\"}"));
+        String sg = AttackSurface.summarize(List.of(signals), 150);
+        check("scope: CORS wildcard signal", sg.contains("cors:*"));
+        check("scope: graphql signal", sg.contains("graphql"));
+        check("scope: api-version signal", sg.contains("api-v2"));
+        check("scope: reflected-input signal", sg.contains("reflects-input"));
+
+        // The Surface: endpoint labels (drill-down), keys (diff), representatives, and functional areas.
+        AttackSurface.Surface surface = AttackSurface.analyze(List.of(
+                rr(req("GET", "https://ex.com/api/orders/5", "ex.com", true, List.of()),
+                        resp(200, List.of(), "{}")),
+                rr(req("GET", "https://ex.com/admin/users", "ex.com", true, List.of()),
+                        resp(200, List.of(), "{}"))), 150);
+        check("scope: endpoint label normalised", surface.endpointLabels().contains("GET /api/orders/{id}"));
+        check("scope: two endpoint keys", surface.endpointKeys().size() == 2);
+        check("scope: representative per endpoint", surface.representatives().containsKey("GET /api/orders/{id}"));
+        check("scope: areas by first path segment", surface.areaSummaries().containsKey("/api")
+                && surface.areaSummaries().containsKey("/admin"));
+        check("scope: empty surface is empty", AttackSurface.analyze(List.of(), 150).isEmpty());
     }
 
     // ---- assertions ----
