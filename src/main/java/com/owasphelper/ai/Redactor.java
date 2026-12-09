@@ -3,6 +3,7 @@ package com.owasphelper.ai;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -12,7 +13,9 @@ import java.util.regex.Pattern;
  * <p>It removes four kinds of secret:</p>
  * <ul>
  *   <li>the value of any header whose name looks sensitive (cookies, authorization, API keys, CSRF and
- *       session headers);</li>
+ *       session headers). {@code Set-Cookie} keeps the cookie's name and attributes ({@code Secure},
+ *       {@code HttpOnly}, {@code SameSite} and so on) and loses only the value, so the AI can judge the
+ *       flags instead of guessing;</li>
  *   <li>the value of any sensitively-named parameter in the request line's query string (for example
  *       {@code ?sessionid=...} or {@code ?password=...});</li>
  *   <li>the value of any sensitively-named field in a form-encoded or JSON body (for example a
@@ -112,7 +115,11 @@ final class Redactor {
                     line = redactRequestLineQuery(bare) + (cr ? "\r" : "");
                 } else {
                     int colon = bare.indexOf(':');
-                    if (colon > 0 && isSensitiveName(bare.substring(0, colon).trim())) {
+                    String name = colon > 0 ? bare.substring(0, colon).trim() : "";
+                    if (name.equalsIgnoreCase("set-cookie")) {
+                        line = bare.substring(0, colon) + ": " + redactSetCookie(bare.substring(colon + 1))
+                                + (cr ? "\r" : "");
+                    } else if (colon > 0 && isSensitiveName(name)) {
                         line = bare.substring(0, colon) + ": " + REDACTED + (cr ? "\r" : "");
                     } else if (colon > 0) {
                         // A non-sensitive header whose value is a URL can still carry a token in its query
@@ -147,6 +154,85 @@ final class Redactor {
             return before + redactQueryPairs(rest.substring(0, sp)) + rest.substring(sp);
         }
         return before + redactQueryPairs(rest);
+    }
+
+    /**
+     * A URL with sensitive query-string values and secret token shapes blanked, the same way the request
+     * line is redacted. For the "URL:" line of a prompt, which would otherwise carry the raw query string
+     * (for example {@code ?access_token=...}) past the redaction of the request itself.
+     */
+    static String redactUrl(String url) {
+        if (url == null || url.isEmpty()) {
+            return url;
+        }
+        return redactSecrets(redactValueQuery(url));
+    }
+
+    /** RFC 6265 cookie-name characters (an HTTP token), with a length cap. */
+    private static final Pattern COOKIE_NAME = Pattern.compile("[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}");
+    private static final Pattern COOKIE_PATH = Pattern.compile("/[^\\s,;]*");
+    private static final Pattern COOKIE_DOMAIN = Pattern.compile("\\.?[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*");
+    private static final Pattern COOKIE_MAX_AGE = Pattern.compile("-?\\d{1,12}");
+    private static final Pattern COOKIE_EXPIRES = Pattern.compile(
+            "[A-Za-z]{3,9},? \\d{1,2}[ -][A-Za-z]{3}[ -]\\d{2,4} \\d{1,2}:\\d{2}:\\d{2}(?: GMT)?");
+    private static final Set<String> COOKIE_SAMESITE = Set.of("strict", "lax", "none");
+    private static final Set<String> COOKIE_PRIORITY = Set.of("low", "medium", "high");
+
+    /**
+     * Blanks a {@code Set-Cookie} value but keeps the cookie's name and attributes, for example
+     * {@code session=[redacted]; Path=/; Secure; HttpOnly; SameSite=Strict}. Blanking the whole header hid
+     * the flags, so the AI couldn't tell whether {@code Secure}, {@code HttpOnly} and {@code SameSite} were
+     * set and reported them missing.
+     *
+     * <p>Fails closed: an attribute is kept only in its expected shape, and anything else, such as an
+     * unknown attribute or a second cookie folded into the same line after a comma, is blanked, so no cookie
+     * value gets through.</p>
+     */
+    static String redactSetCookie(String value) {
+        String[] parts = value.split(";", -1);
+        String first = parts[0].trim();
+        int eq = first.indexOf('=');
+        String name = eq > 0 ? first.substring(0, eq).trim() : "";
+        StringBuilder out = new StringBuilder(value.length() + 16);
+        out.append(COOKIE_NAME.matcher(name).matches() ? name + "=" + REDACTED : REDACTED);
+        for (int i = 1; i < parts.length; i++) {
+            String attribute = parts[i].trim();
+            if (!attribute.isEmpty()) {
+                out.append("; ").append(cookieAttribute(attribute));
+            }
+        }
+        return out.toString();
+    }
+
+    /** One {@code Set-Cookie} attribute as written when it has its expected shape, otherwise blanked. */
+    private static String cookieAttribute(String attribute) {
+        int eq = attribute.indexOf('=');
+        String key = (eq < 0 ? attribute : attribute.substring(0, eq)).trim();
+        String val = eq < 0 ? null : attribute.substring(eq + 1).trim();
+        switch (key.toLowerCase(Locale.ROOT)) {
+            case "secure":
+            case "httponly":
+            case "partitioned":
+                return key; // flags take no value; one written anyway is dropped, not shown
+            case "samesite":
+                return keepIf(key, val, val != null && COOKIE_SAMESITE.contains(val.toLowerCase(Locale.ROOT)));
+            case "priority":
+                return keepIf(key, val, val != null && COOKIE_PRIORITY.contains(val.toLowerCase(Locale.ROOT)));
+            case "path":
+                return keepIf(key, val, val != null && COOKIE_PATH.matcher(val).matches());
+            case "domain":
+                return keepIf(key, val, val != null && COOKIE_DOMAIN.matcher(val).matches());
+            case "max-age":
+                return keepIf(key, val, val != null && COOKIE_MAX_AGE.matcher(val).matches());
+            case "expires":
+                return keepIf(key, val, val != null && COOKIE_EXPIRES.matcher(val).matches());
+            default:
+                return REDACTED;
+        }
+    }
+
+    private static String keepIf(String key, String val, boolean wellFormed) {
+        return key + "=" + (wellFormed ? val : REDACTED);
     }
 
     /** Redacts sensitive parameter values in the "?a=b&c=d" part of a request line. */

@@ -749,11 +749,12 @@ public final class DashboardTab implements FindingListener {
 
     /**
      * The row a finding is listed in: one per host, category and issue name, and for endpoint-specific
-     * findings one per URL path as well.
+     * findings one per URL path as well. AI titles are free text, so they are compared by their words
+     * (see {@link AiTasks#titleKey}) and a reworded copy of the same lead doesn't get a row of its own.
      */
     private static String rowKey(OwaspFinding finding, String host, String url) {
         String place = finding.endpointSpecific() ? withoutQuery(url) : "";
-        return host + "|" + place + "|" + finding.category().name() + "|" + finding.name();
+        return host + "|" + place + "|" + finding.category().name() + "|" + AiTasks.titleKey(finding.name());
     }
 
     /** Saves the row in the Burp project, in the background, so it is listed again after a restart. */
@@ -1642,7 +1643,7 @@ public final class DashboardTab implements FindingListener {
                     }
                     try {
                         for (AiTasks.Lead lead : AiTasks.discover(cfg, rr)) {
-                            OwaspFinding finding = AiTasks.toFinding(lead);
+                            OwaspFinding finding = AiTasks.toFinding(lead, rr);
                             onFinding(finding, hostOf(rr), urlOf(rr), rr);
                             foundIssues.add(finding.name());
                             added.incrementAndGet();
@@ -1702,7 +1703,11 @@ public final class DashboardTab implements FindingListener {
             html.append("</ul>");
         }
         html.append("<p style='color:#777;'>Leads are tagged <code>[AI]</code> and are tentative; confirm each "
-                + "one yourself. Use <b>AI: build a test request</b> on a lead to get a request for Repeater.</p>");
+                + "one yourself. Each lead quotes the request or response text it rests on, highlighted in the "
+                + "viewers. Leads without such a quote, leads about what the built-in checks already report "
+                + "(security headers, HSTS, cookie flags, CORS, version banners) and \"nothing found\" notes "
+                + "are left out. Use <b>AI: build a test request</b> on a lead to get a request for "
+                + "Repeater.</p>");
         aiOutput.setText(wrapHtml(html.toString()));
         aiOutput.setCaretPosition(0);
     }
