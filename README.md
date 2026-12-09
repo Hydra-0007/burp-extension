@@ -411,7 +411,10 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
   - Leads about what the built-in checks already report from the raw traffic (security headers, HSTS, cookie
     flags, CORS, version banners, framework cookie names), about what one request can't show (rate limiting,
     brute-force protection, lockout, CSRF, session expiry), "nothing found" notes and Info-level leads are
-    dropped. At most 3 leads are kept per request.
+    dropped.
+  - You choose how many leads to keep per request, in the dialog that opens each time you start a run (1 to
+    20, default 3). The dialog starts from the number you chose last time, until the extension reloads. If
+    you allow many on a local model, raise **Max tokens** too, so a long reply isn't cut off before it ends.
   - Configuration and outdated-component leads are listed once per host, like the built-in header checks.
     Other leads are listed once per URL path, and a reworded copy of a lead (for example "Possible IDOR: user
     id" after "Potential IDOR on user ID") joins the existing row.
@@ -423,8 +426,9 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
   Helper → Analyze request with AI** (select several rows to analyze them together). The AI reads the request
   and adds anything it spots to the list as `[AI]` leads, with a summary in the **AI analysis** tab. The
   leads follow the same rules as **Find issues in captured traffic** (a quote from the traffic, no built-in
-  topics), but nothing you picked is skipped. From a lead you can then **AI: build a test request** to try it
-  in Repeater. It does not send anything to the target; it only reads the request you picked.
+  topics, up to 3 leads per request), but nothing you picked is skipped. From a lead you can then **AI: build
+  a test request** to try it in Repeater. It does not send anything to the target; it only reads the request
+  you picked.
 - **Analyze & test a request (sends traffic):** right-click a request and choose **Extensions → OWASP Top 10
   Helper → Analyze & test ... with AI (sends traffic)**. A dialog shows how many in-scope requests will be
   tested, lets you set **how many requests may be sent this run** (default 3, editable each time, capped at the
