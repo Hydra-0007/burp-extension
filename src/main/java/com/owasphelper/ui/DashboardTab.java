@@ -24,10 +24,12 @@ import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.report.ReportEntry;
 import com.owasphelper.report.ReportFormat;
 import com.owasphelper.report.ReportWriter;
+import com.owasphelper.scan.AccessControl;
 import com.owasphelper.scan.FindingListener;
 import com.owasphelper.scan.WebsiteScanner;
 import com.owasphelper.settings.CheckSettings;
 import com.owasphelper.settings.EditionSetting;
+import com.owasphelper.store.FalsePositive;
 import com.owasphelper.store.FindingStore;
 import com.owasphelper.store.SavedFinding;
 import com.owasphelper.util.Html;
@@ -50,6 +52,7 @@ import javax.swing.JSpinner;
 import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
+import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.JToggleButton;
 import javax.swing.ListSelectionModel;
@@ -62,6 +65,7 @@ import javax.swing.event.PopupMenuListener;
 import javax.swing.filechooser.FileFilter;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.table.AbstractTableModel;
+import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.TableRowSorter;
 import java.awt.BorderLayout;
 import java.awt.Component;
@@ -135,7 +139,7 @@ public final class DashboardTab implements FindingListener {
     private final JPanel root;
     private final FindingTableModel model;
     private final TableRowSorter<FindingTableModel> sorter;
-    private final RowFilter<FindingTableModel, Integer> inScopeFilter;
+    private final RowFilter<FindingTableModel, Integer> rowFilter;
     private final JTable table;
     private final JEditorPane advisory;
     private final JEditorPane aiOutput;
@@ -155,6 +159,19 @@ public final class DashboardTab implements FindingListener {
     private final JMenuItem askAi = new JMenuItem("Ask AI about this finding");
     private final JMenuItem aiBuildRequest = new JMenuItem("AI: build a test request");
     private final JMenuItem aiSendRequest = new JMenuItem("Send AI test request to Repeater");
+    private final JMenuItem markFalsePositive = new JMenuItem("Mark as false positive");
+    private final JMenuItem unmarkFalsePositive = new JMenuItem("Not a false positive");
+    /**
+     * False-positive marks the user made, keyed by finding signature (the same key rows are listed under).
+     * Read on scanner threads through {@link #isSuppressed}, written on the EDT, so it is concurrent.
+     */
+    private final ConcurrentHashMap<String, FalsePositive> falsePositives = new ConcurrentHashMap<>();
+    /** When true, rows marked a false positive are shown (greyed) instead of hidden. EDT only. */
+    private boolean showFalsePositives;
+    /** The second user's session for the access-control check, or null until set. EDT only. */
+    private AccessControl.SecondUser secondUser;
+    /** Most captured requests one access-control run re-sends, to bound it. */
+    private static final int ACCESS_CHECK_LIMIT = 20;
     /** True while a whole-list AI task (review or discovery) runs, so two don't overlap. */
     private final AtomicBoolean aiTaskRunning = new AtomicBoolean();
     /**
@@ -166,7 +183,7 @@ public final class DashboardTab implements FindingListener {
     private final JButton crawlScanButton = new JButton("Crawl & scan site...");
     private final JButton checksButton = new JButton("Checks...");
     private final JLabel scanStatus = new JLabel(" ");
-    private final JButton cancelAiButton = new JButton("Cancel AI task");
+    private final JButton cancelAiButton = new JButton("Cancel task");
     /** The running whole-list AI task (review or discovery), so the Cancel button can stop it. */
     private volatile SwingWorker<Void, Void> aiTaskWorker;
     /** Runs the on-demand scans; set by {@link #enableScanning} once the checks exist. */
@@ -203,11 +220,17 @@ public final class DashboardTab implements FindingListener {
         this.sorter = new TableRowSorter<>(model);
         // Sort the Severity column by risk (High, Medium, Low, Information), not alphabetically.
         this.sorter.setComparator(1, Comparator.comparingInt(v -> severityRank(String.valueOf(v))));
-        this.inScopeFilter = new RowFilter<>() {
+        this.rowFilter = new RowFilter<>() {
             @Override
             public boolean include(Entry<? extends FindingTableModel, ? extends Integer> entry) {
                 Row row = model.rowAt(entry.getIdentifier());
-                return row != null && inScope(row);
+                if (row == null) {
+                    return false;
+                }
+                if (row.falsePositive && !showFalsePositives) {
+                    return false; // marked a false positive and not currently shown
+                }
+                return !inScopeOnly || inScope(row);
             }
         };
 
@@ -225,6 +248,8 @@ public final class DashboardTab implements FindingListener {
             }
         });
         table.setComponentPopupMenu(rowMenu());
+        sorter.setRowFilter(rowFilter);
+        installFalsePositiveRenderer();
 
         advisory = new JEditorPane();
         advisory.setEditable(false);
@@ -281,6 +306,11 @@ public final class DashboardTab implements FindingListener {
         filterButtons.add(inScopeButton);
         filterButtons.add(allButton);
 
+        JToggleButton showFpButton = new JToggleButton("Show false positives");
+        showFpButton.setToolTipText("Show the findings you marked as false positives (greyed), so you can "
+                + "review or restore them");
+        showFpButton.addActionListener(e -> setShowFalsePositives(showFpButton.isSelected()));
+
         // On-demand scanning. Disabled until enableScanning() wires the checks in; the crawl button then
         // stays disabled in Burp Community, which has no scanner.
         scanCapturedButton.setEnabled(false);
@@ -315,6 +345,22 @@ public final class DashboardTab implements FindingListener {
         aiMenu.add(aiReviewItem);
         aiMenu.add(aiDiscoverItem);
         aiButton.addActionListener(e -> aiMenu.show(aiButton, 0, aiButton.getHeight()));
+
+        JButton accessButton = new JButton("Access check \u25be");
+        accessButton.setToolTipText("Re-send captured requests as a second user to find broken access "
+                + "control (IDOR). Sends real traffic.");
+        JPopupMenu accessMenu = new JPopupMenu();
+        JMenuItem setSecondUser = new JMenuItem("Set second user session...");
+        setSecondUser.setToolTipText("Paste a second account's Cookie (and Authorization) header to test with");
+        setSecondUser.addActionListener(e -> openSecondUserDialog());
+        JMenuItem runAccessCheck = new JMenuItem("Check captured traffic...");
+        runAccessCheck.setToolTipText("Re-send captured in-scope requests as the second user and compare the "
+                + "responses");
+        runAccessCheck.addActionListener(e -> accessCheckFromTraffic());
+        accessMenu.add(setSecondUser);
+        accessMenu.add(runAccessCheck);
+        accessButton.addActionListener(e -> accessMenu.show(accessButton, 0, accessButton.getHeight()));
+
         JButton clear = new JButton("Clear");
         clear.setToolTipText(store.isAvailable()
                 ? "Remove every finding from the list and from the Burp project"
@@ -327,6 +373,8 @@ public final class DashboardTab implements FindingListener {
         buttons.add(inScopeButton);
         buttons.add(Box.createHorizontalStrut(6));
         buttons.add(allButton);
+        buttons.add(Box.createHorizontalStrut(6));
+        buttons.add(showFpButton);
         buttons.add(Box.createHorizontalStrut(12));
         buttons.add(scanCapturedButton);
         buttons.add(Box.createHorizontalStrut(6));
@@ -338,6 +386,8 @@ public final class DashboardTab implements FindingListener {
         buttons.add(Box.createHorizontalStrut(6));
         buttons.add(aiButton);
         buttons.add(Box.createHorizontalStrut(6));
+        buttons.add(accessButton);
+        buttons.add(Box.createHorizontalStrut(6));
         buttons.add(clear);
 
         JPanel top = new JPanel(new BorderLayout(8, 0));
@@ -345,10 +395,10 @@ public final class DashboardTab implements FindingListener {
         top.add(buttons, BorderLayout.EAST);
 
         // A second line under the toolbar for on-demand scan progress; blank when idle. A Cancel button
-        // appears at its right only while a whole-list AI task is running.
+        // appears at its right only while a cancellable background task (AI or access check) is running.
         scanStatus.setForeground(new java.awt.Color(0x55, 0x55, 0x55));
         cancelAiButton.setVisible(false);
-        cancelAiButton.setToolTipText("Stop the running AI task after the item in progress");
+        cancelAiButton.setToolTipText("Stop the running task after the item in progress");
         cancelAiButton.addActionListener(e -> cancelAiTask());
         JPanel statusRow = new JPanel(new BorderLayout(6, 0));
         statusRow.add(scanStatus, BorderLayout.CENTER);
@@ -366,12 +416,20 @@ public final class DashboardTab implements FindingListener {
         askAi.addActionListener(e -> askAi(menuRow));
         aiBuildRequest.addActionListener(e -> buildTestRequest(menuRow));
         aiSendRequest.addActionListener(e -> sendAiTestRequest(menuRow));
+        markFalsePositive.addActionListener(e -> markAsFalsePositive(menuRow));
+        unmarkFalsePositive.addActionListener(e -> unmarkFalsePositive(menuRow));
+        markFalsePositive.setToolTipText("Hide this finding, keep it out of reports and new scans, and "
+                + "remember that across restarts");
+        unmarkFalsePositive.setToolTipText("Treat this finding as real again");
         menu.add(sendToRepeater);
         menu.add(copyUrl);
         menu.addSeparator();
         menu.add(askAi);
         menu.add(aiBuildRequest);
         menu.add(aiSendRequest);
+        menu.addSeparator();
+        menu.add(markFalsePositive);
+        menu.add(unmarkFalsePositive);
         menu.addPopupMenuListener(new PopupMenuListener() {
             @Override
             public void popupMenuWillBecomeVisible(PopupMenuEvent e) {
@@ -391,6 +449,11 @@ public final class DashboardTab implements FindingListener {
                 aiBuildRequest.setEnabled(menuRow != null && hasEvidence(menuRow));
                 aiSendRequest.setEnabled(menuRow != null && menuRow.aiTestRequest != null
                         && hasEvidence(menuRow));
+                // One of the two shows, depending on whether this row is already marked a false positive.
+                boolean marked = menuRow != null && menuRow.falsePositive;
+                markFalsePositive.setVisible(menuRow == null || !marked);
+                markFalsePositive.setEnabled(menuRow != null);
+                unmarkFalsePositive.setVisible(marked);
             }
 
             @Override
@@ -674,6 +737,11 @@ public final class DashboardTab implements FindingListener {
      * @return how many saved findings are listed
      */
     public int restoreSavedFindings() {
+        // Load the false-positive marks first, so a restored finding that was dismissed comes back hidden,
+        // and the scan check (registered after this) can suppress those issues from the start.
+        for (FalsePositive fp : store.loadFalsePositives()) {
+            falsePositives.put(fp.signature(), fp);
+        }
         Map<String, SavedFinding> byKey = new LinkedHashMap<>();
         for (SavedFinding saved : store.loadAll()) {
             if (byKey.putIfAbsent(rowKey(saved.finding(), saved.host(), saved.url()), saved) != null) {
@@ -695,6 +763,12 @@ public final class DashboardTab implements FindingListener {
                 }
                 Row row = new Row(saved.id(), saved.firstSeen(), saved.finding(), saved.host(), saved.url(), null);
                 row.evidenceInProject = saved.hasEvidence();
+                FalsePositive mark = falsePositives.get(e.getKey());
+                if (mark != null) {
+                    row.falsePositive = true;
+                    row.fpReason = mark.reason();
+                    row.fpMarkedAt = mark.markedAt();
+                }
                 rowsByKey.put(e.getKey(), row);
                 rows.add(row);
             }
@@ -719,6 +793,13 @@ public final class DashboardTab implements FindingListener {
             Row existing = rowsByKey.get(key);
             if (existing == null) {
                 Row row = new Row(FindingStore.newId(), seen, finding, safeHost, safeUrl, kept);
+                FalsePositive mark = falsePositives.get(key);
+                if (mark != null) {
+                    // Already dismissed on an earlier scan: list it hidden, don't resurface it.
+                    row.falsePositive = true;
+                    row.fpReason = mark.reason();
+                    row.fpMarkedAt = mark.markedAt();
+                }
                 rowsByKey.put(key, row);
                 model.add(row);
                 updateSummary();
@@ -808,8 +889,16 @@ public final class DashboardTab implements FindingListener {
             return;
         }
         inScopeOnly = enabled;
-        sorter.setRowFilter(enabled ? inScopeFilter : null);
-        updateSummary();
+        applyFilter();
+    }
+
+    /** Shows or hides the rows marked a false positive. Runs on the EDT. */
+    private void setShowFalsePositives(boolean show) {
+        if (showFalsePositives == show) {
+            return;
+        }
+        showFalsePositives = show;
+        applyFilter();
     }
 
     /** Forgets every cached scope result and filters again. Runs on the EDT. */
@@ -821,10 +910,94 @@ public final class DashboardTab implements FindingListener {
     }
 
     private void refilter() {
-        if (inScopeOnly) {
-            sorter.sort(); // re-applies the row filter to every row
-        }
+        applyFilter();
+    }
+
+    /** Re-applies the row filter (scope and false-positive visibility) and refreshes the summary. EDT only. */
+    private void applyFilter() {
+        sorter.setRowFilter(rowFilter); // re-runs the filter over every row
         updateSummary();
+    }
+
+    /** Greys the rows marked a false positive, so they stand out when "Show false positives" is on. */
+    private void installFalsePositiveRenderer() {
+        final DefaultTableCellRenderer base = new DefaultTableCellRenderer();
+        table.setDefaultRenderer(Object.class, new DefaultTableCellRenderer() {
+            @Override
+            public java.awt.Component getTableCellRendererComponent(JTable t, Object value, boolean selected,
+                    boolean focused, int viewRow, int viewColumn) {
+                java.awt.Component c = base.getTableCellRendererComponent(t, value, selected, focused,
+                        viewRow, viewColumn);
+                Row row = null;
+                try {
+                    row = model.rowAt(t.convertRowIndexToModel(viewRow));
+                } catch (RuntimeException ignored) {
+                    // row index out of range during a model change; fall through with default colours
+                }
+                if (!selected) {
+                    c.setForeground(row != null && row.falsePositive
+                            ? java.awt.Color.GRAY : t.getForeground());
+                }
+                return c;
+            }
+        });
+    }
+
+    /** The project signature a finding is listed and marked under. Mirrors {@link #rowKey}. */
+    private static String signatureOf(OwaspFinding finding, String host, String url) {
+        return rowKey(finding, host == null ? "" : host, url == null ? "" : url);
+    }
+
+    /** True when the user marked this finding a false positive. Called on scanner threads; thread-safe. */
+    public boolean isSuppressed(OwaspFinding finding, String host, String url) {
+        return falsePositives.containsKey(signatureOf(finding, host, url));
+    }
+
+    /**
+     * Marks a finding a false positive: it is hidden from the list, kept out of reports and the AI review,
+     * and not re-listed by a later scan or when the project reopens. Asks for an optional reason. Runs on
+     * the EDT.
+     */
+    private void markAsFalsePositive(Row row) {
+        if (row == null || row.falsePositive) {
+            return;
+        }
+        String reason = JOptionPane.showInputDialog(dialogParent(),
+                "Mark \"" + row.finding.name() + "\" as a false positive.\nReason (optional):",
+                "Mark as false positive", JOptionPane.QUESTION_MESSAGE);
+        if (reason == null) {
+            return; // cancelled
+        }
+        String signature = signatureOf(row.finding, row.host, row.url);
+        OffsetDateTime now = OffsetDateTime.now();
+        FalsePositive fp = new FalsePositive(signature, reason.strip(), now, row.host, row.url, row.finding.name());
+        falsePositives.put(signature, fp);
+        row.falsePositive = true;
+        row.fpReason = fp.reason();
+        row.fpMarkedAt = now;
+        store.saveFalsePositive(fp);
+        logActivity("Marked a false positive: " + row.finding.name()
+                + (row.host.isEmpty() ? "" : " on " + row.host)
+                + (fp.reason().isEmpty() ? "" : " (" + fp.reason() + ")") + ".");
+        applyFilter();
+        showDetails();
+    }
+
+    /** Removes a finding's false-positive mark, so it is listed, reported and re-scanned again. EDT only. */
+    private void unmarkFalsePositive(Row row) {
+        if (row == null || !row.falsePositive) {
+            return;
+        }
+        String signature = signatureOf(row.finding, row.host, row.url);
+        falsePositives.remove(signature);
+        row.falsePositive = false;
+        row.fpReason = null;
+        row.fpMarkedAt = null;
+        store.deleteFalsePositive(signature);
+        logActivity("Unmarked a false positive: " + row.finding.name()
+                + (row.host.isEmpty() ? "" : " on " + row.host) + ".");
+        applyFilter();
+        showDetails();
     }
 
     /** Whether the row's URL is in scope, asking Burp at most once per row until the scope changes. */
@@ -852,17 +1025,29 @@ public final class DashboardTab implements FindingListener {
         if (total == 0) {
             return;
         }
-        int choice = JOptionPane.showConfirmDialog(dialogParent(),
-                "Remove all " + total + (total == 1 ? " finding" : " findings")
-                        + (store.isAvailable() ? " from the list and from the Burp project?" : " from the list?")
-                        + "\nThis can't be undone.",
-                "Clear findings", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        boolean haveMarks = !falsePositives.isEmpty();
+        JCheckBox forgetMarks = new JCheckBox("Also forget my " + falsePositives.size()
+                + " false-positive mark" + (falsePositives.size() == 1 ? "" : "s"), false);
+        List<Object> message = new ArrayList<>();
+        message.add("Remove all " + total + (total == 1 ? " finding" : " findings")
+                + (store.isAvailable() ? " from the list and from the Burp project?" : " from the list?"));
+        message.add("This can't be undone.");
+        if (haveMarks) {
+            message.add(" ");
+            message.add(forgetMarks); // kept by default, so a fresh scan doesn't re-list dismissed findings
+        }
+        int choice = JOptionPane.showConfirmDialog(dialogParent(), message.toArray(), "Clear findings",
+                JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
         if (choice != JOptionPane.YES_OPTION) {
             return;
         }
         rowsByKey.clear();
         keysWithStoredEvidence.clear();
         model.clear();
+        if (haveMarks && forgetMarks.isSelected()) {
+            falsePositives.clear();
+            store.deleteAllFalsePositives();
+        }
         showDetails();
         updateSummary();
         store.deleteAll();
@@ -885,7 +1070,15 @@ public final class DashboardTab implements FindingListener {
             return;
         }
         OwaspFinding f = r.finding;
-        String html = "<h2>" + Html.escape(f.name()) + "</h2>"
+        String fpBanner = "";
+        if (r.falsePositive) {
+            String when = r.fpMarkedAt == null ? "" : " on " + r.fpMarkedAt.format(TIME_FMT);
+            String why = r.fpReason == null || r.fpReason.isEmpty() ? "" : ": " + Html.escape(r.fpReason);
+            fpBanner = "<p style='color:#a00;'><b>Marked as a false positive" + when + why
+                    + ".</b> It is hidden from the list and left out of reports and new scans. Right-click it "
+                    + "and choose <b>Not a false positive</b> to restore it.</p>";
+        }
+        String html = "<h2>" + Html.escape(f.name()) + "</h2>" + fpBanner
                 + "<p><b>OWASP category:</b> " + Html.escape(f.category().label(edition.get())) + "</p>"
                 + "<p><b>Severity:</b> " + f.severity().name()
                 + " &nbsp; <b>Confidence:</b> " + f.confidence().name() + "</p>"
@@ -1147,12 +1340,16 @@ public final class DashboardTab implements FindingListener {
         return false;
     }
 
-    /** The rows currently shown, in the table's order (so the scope filter and sort are respected). */
+    /**
+     * The rows currently shown, in the table's order (so the scope filter and sort are respected), skipping
+     * any marked a false positive, so the AI review never spends a call on a dismissed finding even when
+     * "Show false positives" is on.
+     */
     private List<Row> listedRows() {
         List<Row> rows = new ArrayList<>();
         for (int i = 0; i < table.getRowCount(); i++) {
             Row r = model.rowAt(table.convertRowIndexToModel(i));
-            if (r != null) {
+            if (r != null && !r.falsePositive) {
                 rows.add(r);
             }
         }
@@ -1625,6 +1822,273 @@ public final class DashboardTab implements FindingListener {
         }
     }
 
+    // ---- two-user access-control check (sends traffic) ----
+
+    /** Prompts for the second user's Cookie and Authorization header values. Kept in memory only. EDT. */
+    private void openSecondUserDialog() {
+        JTextArea cookie = new JTextArea(3, 34);
+        cookie.setLineWrap(true);
+        cookie.setWrapStyleWord(false);
+        JTextField authorization = new JTextField(34);
+        if (secondUser != null) {
+            cookie.setText(secondUser.cookie() == null ? "" : secondUser.cookie());
+            authorization.setText(secondUser.authorization() == null ? "" : secondUser.authorization());
+        }
+        Object[] message = {
+                "Paste a SECOND account's session. The access check re-sends captured requests with it to see",
+                "whether that user can reach the first user's data (broken access control / IDOR).",
+                "It is kept in memory only (never saved) and used only when you run the check.",
+                " ",
+                "Cookie header value (for example \"session=...; prefs=...\"):",
+                new JScrollPane(cookie),
+                "Authorization header value (optional, for example \"Bearer eyJ...\"):",
+                authorization,
+        };
+        int choice = JOptionPane.showConfirmDialog(dialogParent(), message, "Second user session",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) {
+            return;
+        }
+        AccessControl.SecondUser candidate =
+                new AccessControl.SecondUser(cookie.getText().trim(), authorization.getText().trim());
+        if (candidate.isEmpty()) {
+            secondUser = null;
+            JOptionPane.showMessageDialog(dialogParent(), "No session entered, so the second user is cleared.",
+                    "Second user session", JOptionPane.INFORMATION_MESSAGE);
+        } else {
+            secondUser = candidate;
+            logActivity("Second user session set for the access-control check.");
+        }
+    }
+
+    /**
+     * Runs the access-control check over captured in-scope traffic: re-sends each authenticated request as the
+     * second user (and optionally with no session) and compares the responses. Sends real traffic, so it is
+     * scope-gated and confirmed. EDT.
+     */
+    private void accessCheckFromTraffic() {
+        if (webScanner == null) {
+            JOptionPane.showMessageDialog(dialogParent(), "Scanning is not ready yet.", "Access check",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (secondUser == null || secondUser.isEmpty()) {
+            openSecondUserDialog();
+            if (secondUser == null || secondUser.isEmpty()) {
+                return; // still no session
+            }
+        }
+        JCheckBox alsoNoAuthBox = new JCheckBox("Also test with no session (find missing authentication)", true);
+        JCheckBox allowStateChangingBox =
+                new JCheckBox("Also re-send POST and other methods (may change data)", false);
+        Object[] message = {
+                "Re-send captured requests that carried a session, as the second user, and compare responses.",
+                "This sends REAL traffic to the target. Only test targets you are authorized to test.",
+                " ",
+                "Only in-scope requests that were authenticated are tested, GET/HEAD/OPTIONS unless you allow more.",
+                "Up to " + ACCESS_CHECK_LIMIT + " requests are tested; sent requests appear in Burp's Logger.",
+                " ",
+                alsoNoAuthBox,
+                allowStateChangingBox,
+        };
+        if (JOptionPane.showConfirmDialog(dialogParent(), message, "Access check (sends traffic)",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.OK_OPTION) {
+            return;
+        }
+        if (!aiTaskRunning.compareAndSet(false, true)) {
+            JOptionPane.showMessageDialog(dialogParent(), "A task is already running. Wait for it to finish.",
+                    "Access check", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        final boolean alsoNoAuth = alsoNoAuthBox.isSelected();
+        final boolean allowStateChanging = allowStateChangingBox.isSelected();
+        final AccessControl.SecondUser user = secondUser;
+        setScanStatus("Reading captured traffic...");
+        new SwingWorker<List<HttpRequestResponse>, Void>() {
+            @Override
+            protected List<HttpRequestResponse> doInBackground() {
+                return webScanner.capturedTraffic(true, ACCESS_CHECK_LIMIT); // in-scope only; sending is gated too
+            }
+
+            @Override
+            protected void done() {
+                List<HttpRequestResponse> items;
+                try {
+                    items = get();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    aiTaskRunning.set(false);
+                    return;
+                } catch (ExecutionException ex) {
+                    aiTaskRunning.set(false);
+                    setScanStatus(" ");
+                    JOptionPane.showMessageDialog(dialogParent(), "Could not read captured traffic: "
+                            + causeMessage(ex), "Access check", JOptionPane.ERROR_MESSAGE);
+                    return;
+                }
+                if (items.isEmpty()) {
+                    aiTaskRunning.set(false);
+                    setScanStatus(" ");
+                    JOptionPane.showMessageDialog(dialogParent(),
+                            "No in-scope captured traffic to test. Browse the target through Burp and add it to "
+                                    + "Burp's target scope first.", "Access check", JOptionPane.INFORMATION_MESSAGE);
+                    return;
+                }
+                runAccessCheck(items, user, alsoNoAuth, allowStateChanging);
+            }
+        }.execute();
+    }
+
+    /**
+     * The access-control loop, on a background thread. For each authenticated in-scope request it re-sends
+     * the request as the second user (and optionally with no session) and turns a match into a finding.
+     * Precondition: {@link #aiTaskRunning} is already true; this clears it when finished. Starts on the EDT.
+     */
+    private void runAccessCheck(List<HttpRequestResponse> items, AccessControl.SecondUser user,
+                                boolean alsoNoAuth, boolean allowStateChanging) {
+        final AtomicInteger tested = new AtomicInteger();
+        final AtomicInteger found = new AtomicInteger();
+        detailTabs.setSelectedComponent(aiScroll);
+        aiOutput.setText(wrapHtml("<p><i>Access-control check: re-sending up to " + items.size()
+                + " request(s) as a second user" + (alsoNoAuth ? " and with no session" : "") + "&hellip;</i></p>"));
+        aiOutput.setCaretPosition(0);
+        setScanStatus("Access check: starting...");
+        logActivity("Access-control check started: up to " + items.size() + " request(s)"
+                + (alsoNoAuth ? ", with the no-session test" : "")
+                + (allowStateChanging ? ", state-changing methods allowed" : "") + ".");
+        SwingWorker<Void, Void> worker = new SwingWorker<>() {
+            int skipped;
+            int errors;
+
+            @Override
+            protected Void doInBackground() {
+                for (HttpRequestResponse base : items) {
+                    if (unloaded || Thread.currentThread().isInterrupted()) {
+                        break;
+                    }
+                    HttpRequest request = requestOf(base);
+                    HttpResponse original = responseOf(base);
+                    if (request == null || original == null || !AccessControl.hasAuth(request)) {
+                        skipped++;
+                        continue; // not an authenticated request, so access control can't be tested on it
+                    }
+                    if (!allowStateChanging && !AccessControl.isReadOnlyMethod(methodOf(request))) {
+                        skipped++;
+                        continue;
+                    }
+                    checkOne(base, AccessControl.asSecondUser(request, user), original, false);
+                    if (alsoNoAuth && !unloaded && !Thread.currentThread().isInterrupted()) {
+                        checkOne(base, AccessControl.asNoAuth(request), original, true);
+                    }
+                    SwingUtilities.invokeLater(() -> setScanStatus("Access check: re-sent " + tested.get()
+                            + " request(s), " + found.get() + " finding(s)..."));
+                }
+                return null;
+            }
+
+            /** Sends one modified request, compares it with the original, and lists a finding if it matches. */
+            private void checkOne(HttpRequestResponse base, HttpRequest modified, HttpResponse original,
+                                  boolean missingAuth) {
+                HttpRequestResponse sent = sendModified(base, modified);
+                if (sent == null) {
+                    skipped++;
+                    return; // out of scope or the send failed (logged in sendModified)
+                }
+                tested.incrementAndGet();
+                try {
+                    AccessControl.Result result = AccessControl.assess(original, sent.response());
+                    if (result != AccessControl.Result.NONE) {
+                        onFinding(AccessControl.finding(missingAuth, result, original, sent.response()),
+                                hostOf(base), urlOf(base), sent);
+                        found.incrementAndGet();
+                    }
+                } catch (RuntimeException ex) {
+                    errors++;
+                }
+            }
+
+            @Override
+            protected void done() {
+                aiTaskRunning.set(false);
+                finishAiTask();
+                final String fatal = reportTaskFailure(this, "Access-control check");
+                final boolean cancelled = isCancelled();
+                final int t = tested.get();
+                final int f = found.get();
+                final int sk = skipped;
+                final int er = errors;
+                final String state = cancelled ? "cancelled" : fatal != null ? "failed" : "complete";
+                SwingUtilities.invokeLater(() -> {
+                    setScanStatus("Access check " + state + ": re-sent " + t + " request(s), " + f
+                            + " finding(s)" + (sk > 0 ? ", " + sk + " skipped" : "")
+                            + (er > 0 ? ", " + er + " failed" : "")
+                            + (fatal != null ? ", stopped: " + fatal : "") + ".");
+                    aiOutput.setText(wrapHtml("<h2>Access-control check</h2><p>Re-sent <b>" + t
+                            + "</b> request(s)" + (alsoNoAuth ? " (as a second user and with no session)" : "")
+                            + " and added <b>" + f + "</b> finding(s)"
+                            + (sk > 0 ? " (" + sk + " skipped: no session, blocked method, or out of scope)" : "")
+                            + (er > 0 ? " (" + er + " failed)" : "") + ".</p>"
+                            + "<p style='color:#777;'>Findings are tagged <code>[access check]</code>. A "
+                            + "\"possible\" one needs you to compare the two responses by hand. The re-sent "
+                            + "requests are in Burp's Logger.</p>"));
+                    aiOutput.setCaretPosition(0);
+                });
+                logActivity("Access-control check " + (cancelled ? "cancelled" : fatal != null ? "failed"
+                        : "finished") + ": re-sent " + t + ", findings " + f
+                        + (sk > 0 ? ", skipped " + sk : "") + (er > 0 ? ", failed " + er : "") + ".");
+            }
+        };
+        startAiTask(worker);
+        worker.execute();
+    }
+
+    /**
+     * Sends a modified request through Burp against the original's service, enforcing scope. Returns the sent
+     * request/response, or null if it was out of scope or the send failed.
+     */
+    private HttpRequestResponse sendModified(HttpRequestResponse base, HttpRequest modified) {
+        try {
+            HttpRequest request = modified;
+            if (base.httpService() != null) {
+                request = request.withService(base.httpService());
+            }
+            String url = request.url();
+            if (url == null || !isInScope(url)) {
+                logActivity("Access check skipped (out of scope).");
+                return null;
+            }
+            logActivity("Access check sending " + methodOf(request) + " " + url + ".");
+            return api.http().sendRequest(request);
+        } catch (RuntimeException e) {
+            logActivity("Access check request could not be sent: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static HttpRequest requestOf(HttpRequestResponse rr) {
+        try {
+            return rr == null ? null : rr.request();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static HttpResponse responseOf(HttpRequestResponse rr) {
+        try {
+            return rr == null ? null : rr.response();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static String methodOf(HttpRequest request) {
+        try {
+            return request == null || request.method() == null ? "" : request.method();
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
     /** A label and a field on one line, for a JOptionPane message. */
     private static JPanel labeled(String label, Component field) {
         JPanel p = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 4, 0));
@@ -2005,12 +2469,16 @@ public final class DashboardTab implements FindingListener {
         }.execute();
     }
 
-    /** The findings currently listed, in the table's order, so an export matches what the user sees. */
+    /**
+     * The findings currently listed, in the table's order, so an export matches what the user sees, but
+     * never the ones marked a false positive, so a dismissed finding stays out of every report even if it
+     * is being shown.
+     */
     private List<ReportEntry> listedEntries() {
         List<ReportEntry> entries = new ArrayList<>();
         for (int i = 0; i < table.getRowCount(); i++) {
             Row r = model.rowAt(table.convertRowIndexToModel(i));
-            if (r != null) {
+            if (r != null && !r.falsePositive) {
                 entries.add(new ReportEntry(r.finding, r.host, r.url, r.firstSeen));
             }
         }
@@ -2036,15 +2504,25 @@ public final class DashboardTab implements FindingListener {
             return;
         }
         int shown = sorter.getViewRowCount();
+        int fpCount = 0;
+        for (Row r : model.rows()) {
+            if (r.falsePositive) {
+                fpCount++;
+            }
+        }
+        int active = total - fpCount;
+        String fpNote = fpCount == 0 ? ""
+                : " (" + fpCount + (showFalsePositives ? " shown as" : "") + " false positive"
+                        + (fpCount == 1 ? "" : "s") + (showFalsePositives ? "" : ", hidden") + ")";
         StringBuilder sb = new StringBuilder();
         if (inScopeOnly) {
-            sb.append("In-scope findings: ").append(shown).append(" of ").append(total);
+            sb.append("In-scope findings: ").append(shown).append(" of ").append(active).append(fpNote);
             if (shown == 0) {
                 summary.setText(sb.append(". None of them are on URLs in Burp's target scope.").toString());
                 return;
             }
         } else {
-            sb.append("Total findings: ").append(total);
+            sb.append("Total findings: ").append(active).append(fpNote);
         }
 
         OwaspEdition labels = edition.get();
@@ -2191,6 +2669,11 @@ public final class DashboardTab implements FindingListener {
         boolean evidenceInProject;
         /** Burp's scope result for {@link #url}; null until checked, and again after a scope change. */
         Boolean inScope;
+        /** True when the user marked this finding a false positive; then it is hidden unless shown. */
+        boolean falsePositive;
+        /** The note and time of the false-positive mark, for the advisory; null when not marked. */
+        String fpReason;
+        OffsetDateTime fpMarkedAt;
         /** The AI triage verdict and reason from "Review listed findings"; in memory only, not saved. */
         String aiVerdict;
         String aiReason;

@@ -193,14 +193,18 @@ Right-click a row for:
   **AI analysis** tab (see [AI assistant](#ai-assistant-optional)).
 - **AI: build a test request** and **Send AI test request to Repeater**: ask the AI for a request that would
   confirm the finding, then open it in Repeater (see [AI assistant](#ai-assistant-optional)).
+- **Mark as false positive** / **Not a false positive**: dismiss a finding you've judged wrong, or restore it
+  (see [Marking a false positive](#marking-a-false-positive)).
 
 The **AI** column shows the verdict from **Review listed findings** (blank until you run it).
 
 The toolbar has the OWASP edition drop-down (see [OWASP Top 10 edition](#owasp-top-10-edition)), the two scope
-filter buttons described below, **Scan captured traffic** and **Crawl & scan site...** (see
-[Scanning on demand](#scanning-on-demand)), **Checks...** (see [Turning checks on and off](#turning-checks-on-and-off)),
+filter buttons described below, **Show false positives** (see [Marking a false positive](#marking-a-false-positive)),
+**Scan captured traffic** and **Crawl & scan site...** (see [Scanning on demand](#scanning-on-demand)),
+**Checks...** (see [Turning checks on and off](#turning-checks-on-and-off)),
 **Export...** (see [Exporting a report](#exporting-a-report)), the
-**AI ▾** menu (see [AI assistant](#ai-assistant-optional)), and **Clear**, which asks for confirmation and then
+**AI ▾** menu (see [AI assistant](#ai-assistant-optional)), the **Access check ▾** menu (see
+[Access-control check](#access-control-check-two-users)), and **Clear**, which asks for confirmation and then
 removes every finding from the list and, in Burp Pro, from the project.
 
 ### Turning checks on and off
@@ -222,6 +226,28 @@ Two buttons filter the list by Burp's target scope:
 The list updates as soon as you change the scope. If a finding listed once per host was first seen on an
 out-of-scope URL, such as the `http://` redirect of an in-scope `https://` site, the row switches to the
 next in-scope URL where the same finding turns up, so the filter doesn't hide it.
+
+### Marking a false positive
+
+When a finding is wrong for your target, right-click its row and choose **Mark as false positive**. A small
+box asks for an optional reason. The row is then:
+
+- **hidden** from the list,
+- **left out of reports** (**Export...**) and of the AI **Review listed findings**, even while it is shown,
+- **not added to Burp's Issues list** by later scans (Burp Pro), and
+- **not re-listed** when a later **Scan captured traffic** or live response finds the same thing again, or
+  when you reopen the project.
+
+A finding is matched by the same identity the list groups rows under: its host, its issue, its OWASP category,
+and, for a per-page finding, its URL path. So marking "Missing Content-Security-Policy header" on one host
+doesn't hide it on another, and marking a per-page issue on `/search` doesn't hide it on `/profile`. To silence
+a whole check everywhere instead, turn it off in **Checks...**.
+
+**Show false positives** on the toolbar brings the hidden rows back into view, greyed, so you can review them;
+the summary shows how many there are. To treat one as real again, right-click it and choose **Not a false
+positive**. In Burp Pro the marks are saved in the project, so they survive a reload and a restart; in Burp
+Community (no project file) they last until the extension reloads. **Clear** keeps your marks by default (so a
+re-scan doesn't bring dismissed findings back) and offers a tick box to forget them.
 
 ### Scanning on demand
 
@@ -260,8 +286,47 @@ audit in its own task engine: watch progress on Burp's **Dashboard**, and findin
 > Montoya API has no crawl-completion callback. On a long crawl it runs once the count stops rising; verify
 > the timing suits your target.
 
-> This extension's checks look for indicators in traffic. They do not find logic flaws such as broken access
-> control (IDOR), authentication bypass or privilege escalation. Test those by hand in Repeater and Intruder.
+> The passive checks look for indicators in traffic. On their own they do not find logic flaws such as broken
+> access control (IDOR), authentication bypass or privilege escalation. The
+> [access-control check](#access-control-check-two-users) below tests for one of these (access control) by
+> re-sending requests as a second user; the rest still need testing by hand in Repeater and Intruder.
+
+### Access-control check (two users)
+
+The passive checks can't prove an [IDOR](https://owasp.org/www-community/attacks/Insecure_Direct_Object_Reference)
+or a missing authorization check: one captured request only shows that a user reached their own data, not
+whether someone else could reach it too. The **Access check ▾** menu answers that by re-sending requests as a
+different user and comparing the responses, the way Burp add-ons such as Autorize do. It **sends real traffic**
+to the target, so use it only where you are authorized.
+
+1. **Set second user session...** — paste a second account's `Cookie` header value (and, if the site uses one,
+   its `Authorization` header value). It is kept in memory only, never saved, and used only when you run the
+   check.
+2. **Check captured traffic...** — re-sends the captured, in-scope requests that **were themselves
+   authenticated** (an anonymous request's page is public, so there's nothing to test). For each it swaps in
+   the second user's session and, if you leave the box ticked, also sends the request with **no session** to
+   find endpoints that need no login at all. Only `GET`, `HEAD` and `OPTIONS` are sent unless you tick the box
+   to allow `POST` and other methods (which may change data). Up to 20 requests are tested; the re-sent
+   requests go through Burp and show in **Logger**.
+
+How a pair of responses is judged:
+
+- **Same response** (both a success, bodies identical bar whitespace) → a finding tagged `[access check]`,
+  High, marked firm: the second user, or an unauthenticated client, received the first user's data.
+- **Blocked** (the re-sent request got `401`/`403`, a redirect to a login page, or an access-denied message) →
+  nothing; access control held.
+- **Close but not identical** (both a success, similar size) → a tentative lead to compare by hand (Burp
+  Comparer helps), because the tool can't be sure.
+
+Findings go to the **OWASP Top 10** tab like any other (access-control ones under A01, missing-authentication
+ones under A07), with the re-sent request and response as the evidence. A response's body is **never** copied
+into the finding text, so site data stays out of the advisory and any report. These are **leads to confirm**,
+not proof: verify each one. A **Cancel task** button stops a run after the request in progress. The check runs
+in every edition, because it uses Burp's request sending, not the scanner.
+
+> Re-sending a request as another user can repeat an action the request performs. Keep the default of
+> `GET`/`HEAD`/`OPTIONS` only unless you understand what the other requests do, and never run this against a
+> target you are not authorized to test.
 
 ### Saved with the project
 
@@ -337,9 +402,9 @@ Out of the box it is set up for a **local model served by [Ollama](https://ollam
 machine (`http://localhost:11434/v1`, suggested model `qwen2.5-coder:7b`), so no API key is needed and **no
 finding data leaves your computer**. You can switch to a cloud provider in the settings if you prefer. The
 whole-list features send one request per finding or per captured request, so a local model can be slow; they
-are capped (60 findings for a review, 20 requests for a traffic scan) to keep a run bounded. A **Cancel AI
-task** button appears next to the status line while a review or traffic scan runs and stops it after the item
-in progress.
+are capped (60 findings for a review, 20 requests for a traffic scan) to keep a run bounded. A **Cancel task**
+button appears next to the status line while a review, traffic scan or access-control check runs and stops it
+after the item in progress.
 
 ### Set it up
 
@@ -438,7 +503,7 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
   builds probe requests, the extension **sends them to the target**, and the AI judges each response, adding
   `[AI test]` leads with the sent request and response as evidence (the proof highlighted). Only **in-scope**
   requests are tested, sent requests go through Burp and show in **Logger** (not in Proxy history, which only
-  records traffic through the proxy listener), and a **Cancel AI task** button stops the run. This actively
+  records traffic through the proxy listener), and a **Cancel task** button stops the run. This actively
   attacks the target — use it only where you are authorized.
 
 ### Chat about a finding
@@ -503,8 +568,9 @@ src/main/java/com/owasphelper/
 ├── settings/
 │   └── EditionSetting.java           # the chosen edition, saved in Burp's user preferences
 ├── store/
-│   ├── FindingStore.java             # saves the dashboard's findings in the Burp project and reads them back
-│   └── SavedFinding.java             # one finding read back from the project
+│   ├── FindingStore.java             # saves the findings and false-positive marks in the Burp project, reads them back
+│   ├── SavedFinding.java             # one finding read back from the project
+│   └── FalsePositive.java            # one false-positive mark read back from the project
 ├── ai/
 │   ├── AiProvider.java               # provider presets (OpenAI, Gemini, Anthropic, Ollama, custom)
 │   ├── AiSettings.java               # AI configuration, saved in Burp's user preferences
@@ -520,6 +586,8 @@ src/main/java/com/owasphelper/
 │   ├── Checks.java                   # registry of all checks
 │   ├── CheckContext.java             # parsed request/response shared across checks
 │   ├── FindingListener.java          # bridge to the UI
+│   ├── FalsePositiveFilter.java      # lets the scan check skip findings the user marked a false positive
+│   ├── AccessControl.java            # two-user access check: rewrite auth, compare responses, build findings
 │   ├── OwaspPassiveScanCheck.java    # runs every check -> AuditIssues + dashboard
 │   ├── WebsiteScanner.java           # on-demand scans: re-check captured traffic; crawl/audit a site (Pro)
 │   ├── CommunityTrafficScanner.java  # Burp Community: runs the checks on Proxy and Repeater traffic
@@ -611,6 +679,11 @@ java -cp "testout:out:lib/montoya-api-2026.7.jar" com.owasphelper.ai.AiTests
   and the findings also stay in the project's Issues list. Burp Community has no project files, so there the
   list starts empty each time the extension loads; export a report to keep it.
 - In Burp Pro this complements, and does not replace, Burp's own scanner. Run both.
+- You can dismiss a wrong finding with **Mark as false positive**: it is then hidden, kept out of reports and
+  new scans, and remembered in the project (see [Marking a false positive](#marking-a-false-positive)).
+- The [access-control check](#access-control-check-two-users) re-sends requests as a second user to test for
+  IDOR and missing authorization. It **sends real traffic**, is limited to in-scope requests and safe methods
+  by default, and its findings are **leads to confirm**, not proof.
 - The AI assistant is optional and advisory. It uses your own provider and key, runs only when you ask it, and
   its answers can be wrong — confirm them yourself. Issues it adds from traffic are tagged `[AI]` and marked
   tentative, and its review verdicts are a triage aid, not proof. See [AI assistant](#ai-assistant-optional).

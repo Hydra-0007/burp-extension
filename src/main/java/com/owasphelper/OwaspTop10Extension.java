@@ -58,6 +58,8 @@ public class OwaspTop10Extension implements BurpExtension {
 
         OwaspPassiveScanCheck passiveCheck =
                 new OwaspPassiveScanCheck(checks, dashboard, logging, edition, checkSettings);
+        // Keep findings the user marked a false positive out of Burp's Issues list on later scans.
+        passiveCheck.setFalsePositiveFilter(dashboard::isSuppressed);
 
         // On-demand scanning from the dashboard buttons. "Scan captured traffic" works everywhere; the
         // crawl/active-audit button needs Burp's scanner, so it is offered in Burp Professional only.
