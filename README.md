@@ -483,17 +483,36 @@ Click **Analyze scope**. A dialog offers two ways to get the traffic:
 - **Crawl the in-scope site first, then analyse** (Burp Professional; **sends traffic**) — enter a start URL;
   Burp crawls from it, and once the crawl settles the analysis runs over what it captured.
 
+Tick **Deep analysis** in that dialog for a big site: instead of one call over everything, the extension
+analyses each functional area (by path, for example `/api`, `/admin`, `/auth`) in its own AI call and then
+combines the notes. It covers more endpoints in more depth, but makes several calls, so it is slower and (on a
+cloud provider) costs more — leave it off for small sites.
+
 The extension builds a compact, **redacted** map of the attack surface — hosts, endpoints (path ids shown as
-`{id}`), request-method and parameter **names**, response statuses, which endpoints need a session, and
-server/tech fingerprints. It contains **no values, bodies or secrets**, so site data stays out of the prompt.
-At most 150 endpoints are summarised. The AI turns that into a plain-text report: what the application appears
-to be, its main user flows, notable endpoints and parameters, likely tech stack, and a prioritised list of
-what to test (mapped to the OWASP Top 10).
+`{id}`), request-method and parameter **names with their value type** (for example `id:numeric`, `token:jwt` —
+the type, never the value), response statuses, which endpoints need a session, server/tech fingerprints, and
+behaviour signals (`cors`, `graphql`, `api-v2`, `reflects-input`). It contains **no values, bodies or
+secrets**, so site data stays out of the prompt. At most 150 endpoints are summarised. The AI turns that into
+a plain-text report: what the application appears to be, its main user flows, notable endpoints and parameters,
+likely tech stack, and a prioritised list of what to test (mapped to the OWASP Top 10). If you ran it before
+in this session, a line at the top lists the endpoints **new since the last analysis**.
+
+Buttons by the report:
+
+- **Test checklist** — asks the AI for a concrete, copy-pasteable test checklist (Markdown `- [ ]` tasks
+  grouped by OWASP category), shown under the report.
+- **Export report** — saves the report and checklist as a Markdown, HTML or text file.
 
 Then **chat** about the scope in the same tab. Ask your own questions, or use the quick buttons — *User flows*,
-*Where to test IDOR*, *Injection points*, *Auth weaknesses*, *Ideas to try*. The chat sends only the redacted
-summary as its context. It is **read-only**: it never sends traffic to the target (only the optional crawl
-does), and its suggestions are **ideas to confirm**, not proof. Replies are shown as plain text.
+*Where to test IDOR*, *Injection points*, *Auth weaknesses*, *Ideas to try*. The **Focus endpoint** drop-down
+pulls one endpoint's (redacted) request and response into the conversation, so you can drill into it; with an
+endpoint focused, **Send request to Repeater** opens a request the AI writes (with the real headers restored
+from that endpoint). The chat sends only the redacted summary (plus the focused endpoint, if any) as its
+context. It is **read-only**: it never sends traffic to the target (only the optional crawl does), and its
+suggestions are **ideas to confirm**, not proof. Replies are shown as plain text.
+
+In Burp Pro the report and the scope chat are **saved in the project**, so they return when you reopen it (the
+drill-down list is rebuilt the next time you analyse). A long analysis shows a **Cancel task** button.
 
 ### Use it
 
@@ -610,7 +629,8 @@ src/main/java/com/owasphelper/
 ├── store/
 │   ├── FindingStore.java             # saves the findings and false-positive marks in the Burp project, reads them back
 │   ├── SavedFinding.java             # one finding read back from the project
-│   └── FalsePositive.java            # one false-positive mark read back from the project
+│   ├── FalsePositive.java            # one false-positive mark read back from the project
+│   └── ScopeState.java               # the saved AI Scope report, summary and chat
 ├── ai/
 │   ├── AiProvider.java               # provider presets (OpenAI, Gemini, Anthropic, Ollama, custom)
 │   ├── AiSettings.java               # AI configuration, saved in Burp's user preferences

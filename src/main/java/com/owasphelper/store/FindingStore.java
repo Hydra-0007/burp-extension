@@ -51,6 +51,8 @@ public final class FindingStore {
     static final String CHAT_PREFIX = "chat-";
     /** One per false-positive mark, keyed by the finding's signature so a returning finding matches it. */
     static final String FP_PREFIX = "fp-";
+    /** The single saved "AI Scope" report, its summary and its chat, so they return when the project reopens. */
+    static final String SCOPE_KEY = "scope";
     /** Bump when the saved fields change incompatibly. Findings saved by a newer version are skipped, not deleted. */
     static final int FORMAT = 1;
     private static final long CLOSE_TIMEOUT_SECONDS = 15;
@@ -73,6 +75,8 @@ public final class FindingStore {
     private static final String K_FP_SIGNATURE = "fpSignature";
     private static final String K_FP_REASON = "fpReason";
     private static final String K_FP_MARKED = "fpMarked";
+    private static final String K_SCOPE_REPORT = "scopeReport";
+    private static final String K_SCOPE_SUMMARY = "scopeSummary";
 
     private final PersistedObject data;
     private final Logging logging;
@@ -212,6 +216,44 @@ public final class FindingStore {
         return marks;
     }
 
+    /** The saved AI Scope report, summary and chat, or null if none is saved or it can't be read. */
+    public ScopeState loadScope() {
+        if (data == null) {
+            return null;
+        }
+        try {
+            if (!data.childObjectKeys().contains(SCOPE_KEY)) {
+                return null;
+            }
+            PersistedObject s = data.getChildObject(SCOPE_KEY);
+            if (s == null) {
+                return null;
+            }
+            Integer format = s.getInteger(K_FORMAT);
+            if (format == null || format > FORMAT) {
+                return null;
+            }
+            String report = orEmpty(s.getString(K_SCOPE_REPORT));
+            String summary = orEmpty(s.getString(K_SCOPE_SUMMARY));
+            List<ChatMessage> chat = new ArrayList<>();
+            List<String> roles = s.getStringList(K_CHAT_ROLES);
+            List<String> texts = s.getStringList(K_CHAT_TEXTS);
+            if (roles != null && texts != null) {
+                int n = Math.min(roles.size(), texts.size());
+                for (int i = 0; i < n; i++) {
+                    chat.add(new ChatMessage(ChatMessage.Role.fromWire(roles.get(i)), texts.get(i)));
+                }
+            }
+            if (report.isEmpty() && summary.isEmpty() && chat.isEmpty()) {
+                return null;
+            }
+            return new ScopeState(report, summary, chat);
+        } catch (RuntimeException | LinkageError e) {
+            log("OWASP Top 10 Helper could not read the saved AI Scope analysis from the project: " + e);
+            return null;
+        }
+    }
+
     /** The request and response saved with a finding, or null. Reads the project on the calling thread. */
     public HttpRequestResponse loadEvidence(String id) {
         if (data == null || id == null) {
@@ -311,6 +353,40 @@ public final class FindingStore {
             r.setString(K_URL, orEmpty(fp.url()));
             r.setString(K_NAME, orEmpty(fp.name()));
             data.setChildObject(fpKey(fp.signature()), r);
+        });
+    }
+
+    /**
+     * Saves the AI Scope report, its attack-surface summary and its chat, replacing any saved before. A null
+     * report and empty chat delete the saved scope. Runs in the background.
+     */
+    public void saveScope(String report, String summary, List<ChatMessage> chat) {
+        List<ChatMessage> copy = chat == null ? List.of() : new ArrayList<>(chat);
+        String r = report == null ? "" : report;
+        String sum = summary == null ? "" : summary;
+        submit(() -> {
+            if (r.isEmpty() && sum.isEmpty() && copy.isEmpty()) {
+                if (data.childObjectKeys().contains(SCOPE_KEY)) {
+                    data.deleteChildObject(SCOPE_KEY);
+                }
+                return;
+            }
+            PersistedObject s = PersistedObject.persistedObject();
+            s.setInteger(K_FORMAT, FORMAT);
+            s.setString(K_SCOPE_REPORT, r);
+            s.setString(K_SCOPE_SUMMARY, sum);
+            PersistedList<String> roles = PersistedList.persistedStringList();
+            PersistedList<String> texts = PersistedList.persistedStringList();
+            for (ChatMessage m : copy) {
+                if (m == null || m.role() == ChatMessage.Role.SYSTEM) {
+                    continue;
+                }
+                roles.add(m.role().wire());
+                texts.add(m.text());
+            }
+            s.setStringList(K_CHAT_ROLES, roles);
+            s.setStringList(K_CHAT_TEXTS, texts);
+            data.setChildObject(SCOPE_KEY, s);
         });
     }
 
