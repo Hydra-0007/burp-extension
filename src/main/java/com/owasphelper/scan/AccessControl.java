@@ -73,6 +73,16 @@ public final class AccessControl {
         NONE
     }
 
+    /** Whether the second user's session still works, from a request sent with and without it. */
+    public enum SessionStatus {
+        /** The session reached the application (logged in). */
+        ACTIVE,
+        /** The server returned a login or denied response, so the session is wrong or expired. */
+        INVALID,
+        /** Can't tell, for example because the test page is public to everyone. */
+        UNKNOWN
+    }
+
     /** True when the request carries a session to swap or drop: a {@code Cookie} or {@code Authorization} header. */
     public static boolean hasAuth(HttpRequest request) {
         try {
@@ -124,23 +134,14 @@ public final class AccessControl {
         if (original == null || candidate == null) {
             return Result.NONE;
         }
-        int candidateStatus = candidate.statusCode();
-        if (candidateStatus == 401 || candidateStatus == 403) {
-            return Result.NONE; // explicitly refused
+        if (isBlocked(candidate, original)) {
+            return Result.NONE; // refused, bounced to login, or an access-denied page
         }
-        if (candidateStatus >= 300 && candidateStatus < 400 && redirectsToLogin(candidate)) {
-            return Result.NONE; // bounced to a login page
-        }
-        String originalBody = body(original);
-        String candidateBody = body(candidate);
-        if (DENIAL.matcher(candidateBody).find() && !DENIAL.matcher(originalBody).find()) {
-            return Result.NONE; // an access-denied page (even with a 200 status)
-        }
-        if (!is2xx(original.statusCode()) || !is2xx(candidateStatus)) {
+        if (!is2xx(original.statusCode()) || !is2xx(candidate.statusCode())) {
             return Result.NONE; // only a successful re-response can show the data was served
         }
-        String a = normalize(originalBody);
-        String b = normalize(candidateBody);
+        String a = normalize(body(original));
+        String b = normalize(body(candidate));
         if (a.length() < MIN_BODY_CHARS) {
             return Result.NONE; // too little content to judge
         }
@@ -148,6 +149,63 @@ public final class AccessControl {
             return Result.CONFIRMED;
         }
         return lengthRatio(a, b) >= POSSIBLE_LENGTH_RATIO ? Result.POSSIBLE : Result.NONE;
+    }
+
+    /**
+     * True when a response looks like the server refused the request: status {@code 401}/{@code 403}, a
+     * redirect to a login page, or a denial/login message in the body that {@code baseline} doesn't also
+     * carry (so a page that always links to "sign in" isn't mistaken for a denial). {@code baseline} may be
+     * null.
+     */
+    public static boolean isBlocked(HttpResponse candidate, HttpResponse baseline) {
+        if (candidate == null) {
+            return false;
+        }
+        int status = candidate.statusCode();
+        if (status == 401 || status == 403) {
+            return true;
+        }
+        if (status >= 300 && status < 400 && redirectsToLogin(candidate)) {
+            return true;
+        }
+        String baselineBody = baseline == null ? "" : body(baseline);
+        return DENIAL.matcher(body(candidate)).find() && !DENIAL.matcher(baselineBody).find();
+    }
+
+    /**
+     * Judges whether the second user's session still works, from the same request sent once WITH the session
+     * ({@code withSession}) and once with NO session ({@code noSession}).
+     *
+     * <ul>
+     *   <li>{@link SessionStatus#INVALID} — the with-session response is a login/denied page, so the cookie
+     *       is wrong or expired;</li>
+     *   <li>{@link SessionStatus#ACTIVE} — the with-session response succeeds and differs from the
+     *       anonymous one (or the anonymous one was blocked), so the session reached the app;</li>
+     *   <li>{@link SessionStatus#UNKNOWN} — can't tell, for example a public page that looks the same with
+     *       or without the session.</li>
+     * </ul>
+     */
+    public static SessionStatus checkSession(HttpResponse withSession, HttpResponse noSession) {
+        if (withSession == null) {
+            return SessionStatus.UNKNOWN;
+        }
+        if (isBlocked(withSession, noSession)) {
+            return SessionStatus.INVALID;
+        }
+        if (!is2xx(withSession.statusCode())) {
+            return SessionStatus.UNKNOWN; // an odd status (error, redirect elsewhere): can't conclude
+        }
+        if (noSession != null && isBlocked(noSession, null)) {
+            return SessionStatus.ACTIVE; // anonymous was refused, the session wasn't
+        }
+        if (noSession != null) {
+            String withBody = normalize(body(withSession));
+            String noBody = normalize(body(noSession));
+            if (withBody.length() >= MIN_BODY_CHARS && !withBody.equals(noBody)) {
+                return SessionStatus.ACTIVE; // the session changed the response, so it is logged in
+            }
+        }
+        return SessionStatus.UNKNOWN;
     }
 
     /**
