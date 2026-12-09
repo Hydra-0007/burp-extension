@@ -233,7 +233,9 @@ next in-scope URL where the same finding turns up, so the filter doesn't hide it
 ### Marking a false positive
 
 When a finding is wrong for your target, right-click its row and choose **Mark as false positive**. A small
-box asks for an optional reason. The row is then:
+box asks for an optional reason. To dismiss several at once, select them first (Ctrl-click for individual
+rows, Shift-click for a range), then right-click and choose **Mark … findings as false positive**; the reason
+you type applies to all of them. The row is then:
 
 - **hidden** from the list,
 - **left out of reports** (**Export...**) and of the AI **Review listed findings**, even while it is shown,
@@ -247,7 +249,7 @@ doesn't hide it on another, and marking a per-page issue on `/search` doesn't hi
 a whole check everywhere instead, turn it off in **Checks...**.
 
 **Show false positives** on the toolbar brings the hidden rows back into view, greyed, so you can review them;
-the summary shows how many there are. To treat one as real again, right-click it and choose **Not a false
+the summary shows how many there are. To treat them as real again, select one or more and choose **Not a false
 positive**. In Burp Pro the marks are saved in the project, so they survive a reload and a restart; in Burp
 Community (no project file) they last until the extension reloads. **Clear** keeps your marks by default (so a
 re-scan doesn't bring dismissed findings back) and offers a tick box to forget them.
