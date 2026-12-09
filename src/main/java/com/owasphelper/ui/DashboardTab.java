@@ -16,6 +16,7 @@ import com.owasphelper.ai.AiClient;
 import com.owasphelper.ai.AiException;
 import com.owasphelper.ai.AiSettings;
 import com.owasphelper.ai.AiTasks;
+import com.owasphelper.ai.AttackSurface;
 import com.owasphelper.ai.ChatMessage;
 import com.owasphelper.ai.ChatSession;
 import com.owasphelper.ai.FindingPrompt;
@@ -47,6 +48,7 @@ import javax.swing.JMenuItem;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
+import javax.swing.JRadioButton;
 import javax.swing.JScrollPane;
 import javax.swing.JSpinner;
 import javax.swing.JSplitPane;
@@ -146,6 +148,12 @@ public final class DashboardTab implements FindingListener {
     private final JTabbedPane detailTabs;
     private final JScrollPane aiScroll;
     private final ChatPanel chatPanel;
+    private final ScopePanel scopePanel;
+    /** True when Burp has a scanner (Professional), so the scope analysis can offer the crawl option. */
+    private boolean crawlAvailable;
+    /** Most captured in-scope items the scope analysis reads; {@link AttackSurface} then caps endpoints. */
+    private static final int SCOPE_TRAFFIC_LIMIT = 400;
+    private static final int SCOPE_MAX_ENDPOINTS = 150;
     private final ActivityLog activityLog = new ActivityLog();
     private final HttpRequestEditor requestViewer;
     private final HttpResponseEditor responseViewer;
@@ -266,12 +274,14 @@ public final class DashboardTab implements FindingListener {
 
         aiScroll = new JScrollPane(aiOutput);
         chatPanel = new ChatPanel(new ChatHost());
+        scopePanel = new ScopePanel(new ScopeHost());
         detailTabs = new JTabbedPane();
         detailTabs.addTab("Advisory", new JScrollPane(advisory));
         detailTabs.addTab("Request", requestViewer.uiComponent());
         detailTabs.addTab("Response", responseViewer.uiComponent());
         detailTabs.addTab("AI analysis", aiScroll);
         detailTabs.addTab("AI Chat", chatPanel.uiComponent());
+        detailTabs.addTab("AI Scope", scopePanel.uiComponent());
         detailTabs.addTab("Activity log", activityLog.uiComponent());
 
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(table), detailTabs);
@@ -480,6 +490,7 @@ public final class DashboardTab implements FindingListener {
      */
     public void enableScanning(WebsiteScanner scanner, boolean crawlAvailable) {
         this.webScanner = scanner;
+        this.crawlAvailable = crawlAvailable;
         SwingUtilities.invokeLater(() -> {
             scanCapturedButton.setEnabled(true);
             crawlScanButton.setEnabled(crawlAvailable);
@@ -695,6 +706,124 @@ public final class DashboardTab implements FindingListener {
 
     private void setScanStatus(String text) {
         SwingUtilities.invokeLater(() -> scanStatus.setText(text == null || text.isEmpty() ? " " : text));
+    }
+
+    // ---- AI scope analysis (the "AI Scope" tab) ----
+
+    /** Starts the scope analysis: asks about the crawl option, then builds the summary and the report. EDT. */
+    private void analyzeScope() {
+        if (!ensureAiConfigured()) {
+            return;
+        }
+        if (webScanner == null) {
+            JOptionPane.showMessageDialog(dialogParent(), "Scanning is not ready yet.", "AI Scope",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        JRadioButton useCaptured = new JRadioButton(
+                "Use already-captured in-scope traffic (sends nothing to the target)", true);
+        JRadioButton crawlFirst = new JRadioButton(
+                "Crawl the in-scope site first, then analyse (Burp Professional; sends traffic)");
+        crawlFirst.setEnabled(crawlAvailable);
+        ButtonGroup group = new ButtonGroup();
+        group.add(useCaptured);
+        group.add(crawlFirst);
+        JTextField seedField = new JTextField(30);
+        seedField.setEnabled(false);
+        seedField.setToolTipText("The URL to start the crawl from, for example https://target.example.com/");
+        useCaptured.addActionListener(e -> seedField.setEnabled(false));
+        crawlFirst.addActionListener(e -> seedField.setEnabled(true));
+        List<Object> message = new ArrayList<>();
+        message.add("Analyse the in-scope captured traffic with your AI provider to map the site and suggest");
+        message.add("what to test. Only the shape (endpoints, parameter names, tech) is sent, never values.");
+        message.add(" ");
+        message.add(useCaptured);
+        message.add(crawlFirst);
+        if (!crawlAvailable) {
+            message.add("(Crawl needs Burp Professional's scanner; Burp Community has none.)");
+        }
+        message.add(labeled("Start URL for crawl:", seedField));
+        if (JOptionPane.showConfirmDialog(dialogParent(), message.toArray(), "AI Scope analysis",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE) != JOptionPane.OK_OPTION) {
+            return;
+        }
+        boolean crawl = crawlFirst.isSelected();
+        String seedUrl = seedField.getText().trim();
+        if (crawl && seedUrl.isEmpty()) {
+            JOptionPane.showMessageDialog(dialogParent(), "Enter a start URL to crawl from.", "AI Scope",
+                    JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        scopePanel.setModel(aiSettings.snapshot().model());
+        scopePanel.setAnalyzing(true);
+        detailTabs.setSelectedComponent(scopePanel.uiComponent());
+        if (!crawl) {
+            startScopeAnalyze();
+            return;
+        }
+        scopePanel.setStatus("Crawling " + seedUrl + "...");
+        logActivity("AI scope: crawl started from " + seedUrl + ".");
+        // crawlThenNotify sends traffic on its own worker; it runs onSettled only when the crawl settles,
+        // and calls done(...) on a failure (then onSettled never runs, so re-enable the button there).
+        webScanner.crawlThenNotify(seedUrl, new WebsiteScanner.Progress() {
+            @Override
+            public void update(String m) {
+                scopePanel.setStatus(m);
+            }
+
+            @Override
+            public void done(String m) {
+                SwingUtilities.invokeLater(() -> {
+                    scopePanel.setStatus(m);
+                    scopePanel.setAnalyzing(false);
+                });
+                logActivity(m);
+            }
+        }, () -> SwingUtilities.invokeLater(this::startScopeAnalyze));
+    }
+
+    /** Reads the in-scope traffic, builds the attack-surface summary, and asks the AI for a report. EDT. */
+    private void startScopeAnalyze() {
+        final AiSettings.Snapshot cfg = aiSettings.snapshot();
+        scopePanel.setAnalyzing(true);
+        scopePanel.setStatus("Reading captured traffic and asking " + cfg.model() + "...");
+        logActivity("AI scope analysis started (model " + cfg.model() + ").");
+        new SwingWorker<String[], Void>() {
+            @Override
+            protected String[] doInBackground() throws AiException {
+                List<HttpRequestResponse> items = webScanner.capturedTraffic(true, SCOPE_TRAFFIC_LIMIT);
+                if (items.isEmpty()) {
+                    return null; // nothing captured in scope
+                }
+                String summary = AttackSurface.summarize(items, SCOPE_MAX_ENDPOINTS);
+                String report = AiTasks.analyzeScope(cfg, summary);
+                return new String[]{report, summary};
+            }
+
+            @Override
+            protected void done() {
+                scopePanel.setAnalyzing(false);
+                try {
+                    String[] result = get();
+                    if (result == null) {
+                        scopePanel.setStatus(" ");
+                        scopePanel.showReportError("No in-scope traffic captured. Browse the target through Burp "
+                                + "(or use the crawl option), then analyse.");
+                        return;
+                    }
+                    scopePanel.showReport(result[0], result[1]);
+                    scopePanel.setStatus("Scope analysis complete.");
+                    logActivity("AI scope analysis complete (model " + cfg.model() + ").");
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                } catch (ExecutionException ex) {
+                    String msg = causeMessage(ex);
+                    scopePanel.setStatus("Scope analysis failed.");
+                    scopePanel.showReportError(msg);
+                    logActivity("AI scope analysis failed: " + msg);
+                }
+            }
+        }.execute();
     }
 
     /** Records one background action in the Activity log tab. Safe to call from any thread. */
@@ -2512,6 +2641,7 @@ public final class DashboardTab implements FindingListener {
             task.cancel(true);
         }
         chatPanel.shutdown();
+        scopePanel.shutdown();
     }
 
     private static String hostOf(HttpRequestResponse rr) {
@@ -2740,6 +2870,34 @@ public final class DashboardTab implements FindingListener {
                 }
             }
         }.execute();
+    }
+
+    /** Bridges the AI Scope tab to the dashboard's AI settings, analysis orchestration and Activity log. */
+    private final class ScopeHost implements ScopePanel.Host {
+        @Override
+        public boolean ensureAiConfigured() {
+            return DashboardTab.this.ensureAiConfigured();
+        }
+
+        @Override
+        public AiSettings.Snapshot aiSnapshot() {
+            return aiSettings.snapshot();
+        }
+
+        @Override
+        public void logActivity(String message) {
+            DashboardTab.this.logActivity(message);
+        }
+
+        @Override
+        public Component dialogParent() {
+            return DashboardTab.this.dialogParent();
+        }
+
+        @Override
+        public void analyzeScope() {
+            DashboardTab.this.analyzeScope();
+        }
     }
 
     /** Bridges the AI Chat tab to the dashboard's AI settings, project store, Repeater and Activity log. */

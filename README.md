@@ -179,6 +179,9 @@ Select a row to see it in the tabs below the list:
 - **AI Chat**: a back-and-forth conversation with your AI provider about the selected finding and its request
   and response, with quick-question buttons and a **Send request to Repeater** button for any request the AI
   writes (see [Chat about a finding](#chat-about-a-finding)).
+- **AI Scope**: a whole-scope recon view (not tied to the selected row): one click asks the AI to map the
+  in-scope captured traffic into what the application is, its user flows and what is worth testing, then lets
+  you chat about the scope for testing ideas (see [Analyze the scope](#analyze-the-scope-recon--workflow)).
 - **Activity log**: a timestamped record of the background work the dashboard starts, so you can see what the
   extension and the AI are doing. It logs scans and AI tasks when they start, finish or fail, and AI lines
   name the model, so you can tell when finding data was sent to a provider. It does not log every request as
@@ -398,6 +401,10 @@ to the target, **except "Analyze & test a request"**, which actively sends reque
 - **Chat about a finding** — hold a back-and-forth conversation about one finding and its request/response in
   the **AI Chat** tab, with follow-up questions. Reads only; the conversation is saved in the Burp project
   (see [Chat about a finding](#chat-about-a-finding)).
+- **Analyze the scope** — map the whole in-scope captured traffic into a recon report (what the app is, its
+  flows, what to test) and chat about it for ideas, in the **AI Scope** tab (see
+  [Analyze the scope](#analyze-the-scope-recon--workflow)). Reads only; sends only the redacted shape, no
+  values.
 - **Analyze a specific request** — right-click any request in Burp (Proxy history, Repeater, Site map, ...)
   and send it to the AI to check that one request, even if nothing flagged it. Reads only; sends nothing.
 - **Analyze & test a request (sends traffic)** — the active version of the above: the AI builds test requests,
@@ -461,6 +468,30 @@ preferences, so they survive restarts.
 
 All providers are reached through the **OpenAI "chat completions"** format, so one setup works for all of
 them. Anthropic is used through its OpenAI-compatible endpoint rather than its native Messages API.
+
+### Analyze the scope (recon & workflow)
+
+The **AI Scope** detail tab points the AI at the whole in-scope captured traffic (not one finding) and builds
+a recon picture of the target, then lets you chat about it.
+
+Click **Analyze scope**. A dialog offers two ways to get the traffic:
+
+- **Use already-captured in-scope traffic** (default; sends nothing) — summarises what Burp has already
+  captured in scope. Browse the target through Burp first so there is something to analyse.
+- **Crawl the in-scope site first, then analyse** (Burp Professional; **sends traffic**) — enter a start URL;
+  Burp crawls from it, and once the crawl settles the analysis runs over what it captured.
+
+The extension builds a compact, **redacted** map of the attack surface — hosts, endpoints (path ids shown as
+`{id}`), request-method and parameter **names**, response statuses, which endpoints need a session, and
+server/tech fingerprints. It contains **no values, bodies or secrets**, so site data stays out of the prompt.
+At most 150 endpoints are summarised. The AI turns that into a plain-text report: what the application appears
+to be, its main user flows, notable endpoints and parameters, likely tech stack, and a prioritised list of
+what to test (mapped to the OWASP Top 10).
+
+Then **chat** about the scope in the same tab. Ask your own questions, or use the quick buttons — *User flows*,
+*Where to test IDOR*, *Injection points*, *Auth weaknesses*, *Ideas to try*. The chat sends only the redacted
+summary as its context. It is **read-only**: it never sends traffic to the target (only the optional crawl
+does), and its suggestions are **ideas to confirm**, not proof. Replies are shown as plain text.
 
 ### Use it
 
@@ -583,7 +614,8 @@ src/main/java/com/owasphelper/
 │   ├── AiSettings.java               # AI configuration, saved in Burp's user preferences
 │   ├── AiClient.java                 # OpenAI-compatible chat-completions call over the JDK HTTP client
 │   ├── FindingPrompt.java            # builds the system/user prompt for the "explain a finding" reply
-│   ├── AiTasks.java                  # review, find-issues and build-test-request prompts + reply parsing
+│   ├── AiTasks.java                  # review, find-issues, test-request and scope-analysis prompts + parsing
+│   ├── AttackSurface.java            # summarises captured traffic into a redacted attack-surface map (no values)
 │   ├── ChatMessage.java              # one AI Chat turn (role + text)
 │   ├── ChatSession.java              # one finding's chat: turns, attached context, history trimming
 │   ├── Redactor.java                 # strips secrets and trims evidence before it is sent
@@ -610,6 +642,7 @@ src/main/java/com/owasphelper/
 │   ├── DashboardTab.java             # Swing suite tab: findings list, message viewers, menu, export, Ask AI
 │   ├── ActivityLog.java              # the "Activity log" tab: timestamped record of scans and AI tasks
 │   ├── ChatPanel.java                # the "AI Chat" tab: per-finding conversation with the AI provider
+│   ├── ScopePanel.java               # the "AI Scope" tab: whole-scope recon report + chat
 │   ├── AiContextMenu.java            # right-click "Analyze request with AI" in Proxy, Repeater, Site map
 │   └── AiSettingsDialog.java         # dialog for the AI provider, key and model
 └── util/

@@ -301,6 +301,96 @@ public final class WebsiteScanner {
         }
     }
 
+    /**
+     * Starts a Burp crawl from {@code seedUrl} and, once it settles, runs {@code onSettled} (on this
+     * scanner's worker thread) so the caller can work over the freshly captured traffic, for example the AI
+     * scope analysis. Burp Professional only; the crawl sends traffic. Anything else here only reads.
+     *
+     * <p>{@code onSettled} should return quickly (for example schedule the real work on another thread), so
+     * the scanner's single worker isn't held. {@code progress} receives status text; on a failure or while
+     * unloading it gets {@link Progress#done} and {@code onSettled} is not run.</p>
+     */
+    public void crawlThenNotify(String seedUrl, Progress progress, Runnable onSettled) {
+        final String seed = seedUrl == null ? "" : seedUrl.trim();
+        if (seed.isEmpty()) {
+            progress.done("Enter a start URL first.");
+            return;
+        }
+        if (!busy.compareAndSet(false, true)) {
+            progress.done("A scan is already running. Wait for it to finish.");
+            return;
+        }
+        try {
+            worker.execute(() -> {
+                try {
+                    Crawl crawl = api.scanner().startCrawl(CrawlConfiguration.crawlConfiguration(seed));
+                    progress.update("Crawl started from " + seed + " (sending traffic)...");
+                    if (!waitForCrawlSettle(crawl, progress)) {
+                        progress.done("Crawl stopped (the extension is unloading). Burp keeps running the crawl.");
+                        return;
+                    }
+                    progress.update("Crawl settled; analysing the captured traffic...");
+                    onSettled.run();
+                } catch (RuntimeException | LinkageError e) {
+                    log("Could not start the crawl: " + e);
+                    progress.done("Could not start the crawl. Burp's scanner is available in Burp Professional "
+                            + "only. (" + e + ")");
+                } finally {
+                    busy.set(false);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            busy.set(false); // the extension is unloading
+            progress.done("The extension is unloading.");
+        }
+    }
+
+    /**
+     * Waits for a crawl to settle: polls its request count until it stops rising, the crawl makes no
+     * request, this Burp can't report progress, or an overall timeout. Returns true when it settled, false
+     * if the thread was interrupted (the extension is unloading). Reads only.
+     */
+    private boolean waitForCrawlSettle(Crawl crawl, Progress progress) {
+        long start = System.nanoTime();
+        int last = -1;
+        int stable = 0;
+        int zeroPolls = 0;
+        while (!Thread.currentThread().isInterrupted()
+                && (System.nanoTime() - start) < MAX_CRAWL_WAIT_MS * 1_000_000L) {
+            try {
+                Thread.sleep(CRAWL_POLL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            int count;
+            try {
+                count = crawl.requestCount();
+            } catch (RuntimeException | LinkageError e) {
+                break; // this Burp doesn't report crawl progress; proceed
+            }
+            if (count <= 0) {
+                // The crawl never made a request (unreachable or mistyped seed): don't wait the full timeout.
+                if (++zeroPolls >= CRAWL_NO_ACTIVITY_POLLS) {
+                    break;
+                }
+                continue;
+            }
+            zeroPolls = 0;
+            progress.update("Crawling: " + count + " request" + (count == 1 ? "" : "s")
+                    + " so far; analysis will run when the crawl settles...");
+            if (count == last) {
+                if (++stable >= CRAWL_STABLE_POLLS) {
+                    break;
+                }
+            } else {
+                stable = 0;
+                last = count;
+            }
+        }
+        return !Thread.currentThread().isInterrupted();
+    }
+
     // ---- Option B: crawl, and optionally actively audit, a site (Burp Pro; sends traffic) ----
 
     /**
@@ -446,45 +536,7 @@ public final class WebsiteScanner {
      * reads traffic and never sends anything. Verify the exact behaviour in Burp.</p>
      */
     private void runPassiveAfterCrawl(Crawl crawl, boolean alsoAuditing, String seedHost, Progress progress) {
-        long start = System.nanoTime();
-        int last = -1;
-        int stable = 0;
-        int zeroPolls = 0;
-        while (!Thread.currentThread().isInterrupted()
-                && (System.nanoTime() - start) < MAX_CRAWL_WAIT_MS * 1_000_000L) {
-            try {
-                Thread.sleep(CRAWL_POLL_MS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            int count;
-            try {
-                count = crawl.requestCount();
-            } catch (RuntimeException | LinkageError e) {
-                break; // this Burp doesn't report crawl progress; proceed to the passive pass
-            }
-            if (count <= 0) {
-                // The crawl never made a request (unreachable or mistyped seed): don't wait the full timeout.
-                if (++zeroPolls >= CRAWL_NO_ACTIVITY_POLLS) {
-                    break;
-                }
-                continue;
-            }
-            zeroPolls = 0;
-            progress.update("Crawling: " + count + " request" + (count == 1 ? "" : "s")
-                    + " so far; checks will run when the crawl settles...");
-            if (count == last) {
-                if (++stable >= CRAWL_STABLE_POLLS) {
-                    break;
-                }
-            } else {
-                stable = 0;
-                last = count;
-            }
-        }
-
-        if (Thread.currentThread().isInterrupted()) {
+        if (!waitForCrawlSettle(crawl, progress)) {
             progress.done("Crawl scan stopped (the extension is unloading). Burp keeps running the crawl"
                     + (alsoAuditing ? " and audit." : "."));
             return;

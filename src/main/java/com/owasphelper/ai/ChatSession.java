@@ -162,8 +162,17 @@ public final class ChatSession {
      * in addition to the history budget.</p>
      */
     public List<ChatMessage> buildMessages(String contextBlock, int budgetChars) {
+        return buildMessages(SYSTEM_PROMPT, contextBlock, budgetChars);
+    }
+
+    /**
+     * As {@link #buildMessages(String, int)}, but with a caller-supplied system prompt, so a different kind
+     * of conversation (for example a whole-scope chat) can set its own rules while reusing the same context
+     * attachment and history trimming.
+     */
+    public List<ChatMessage> buildMessages(String systemPrompt, String contextBlock, int budgetChars) {
         List<ChatMessage> out = new ArrayList<>();
-        out.add(ChatMessage.system(SYSTEM_PROMPT));
+        out.add(ChatMessage.system(systemPrompt == null ? SYSTEM_PROMPT : systemPrompt));
         if (turns.isEmpty()) {
             return out;
         }

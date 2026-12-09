@@ -15,6 +15,7 @@ import burp.api.montoya.scanner.AuditResult;
 import burp.api.montoya.scanner.audit.insertionpoint.AuditInsertionPoint;
 import burp.api.montoya.scanner.audit.issues.AuditIssue;
 
+import com.owasphelper.ai.AttackSurface;
 import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
 import com.owasphelper.scan.AccessControl;
@@ -227,6 +228,7 @@ public class RunChecks {
         check("other checks still run when one is disabled", countName(cookieOff, "Missing ") >= 1);
 
         accessControlChecks();
+        scopeChecks();
 
         System.out.println();
         System.out.println("RESULTS: " + passed + " passed, " + failed + " failed");
@@ -312,6 +314,36 @@ public class RunChecks {
         v.put("bodyToString", body);
         v.put("headers", List.of());
         return make(HttpResponse.class, v);
+    }
+
+    // ---- AI scope analysis: attack-surface summary (names and shapes only, no values) ----
+
+    private static void scopeChecks() {
+        check("scope: numeric id -> {id}",
+                AttackSurface.normalizePath("https://ex.com/users/1042/orders").equals("/users/{id}/orders"));
+        check("scope: uuid -> {id}", AttackSurface.normalizePath(
+                "https://ex.com/u/550e8400-e29b-41d4-a716-446655440000").equals("/u/{id}"));
+        check("scope: long hex -> {id}",
+                AttackSurface.normalizePath("https://ex.com/f/deadbeefdeadbeef").equals("/f/{id}"));
+        check("scope: words kept", AttackSurface.normalizePath("https://ex.com/api/login").equals("/api/login"));
+        check("scope: query stripped from path",
+                AttackSurface.normalizePath("https://ex.com/search?q=1").equals("/search"));
+        check("scope: root path", AttackSurface.normalizePath("https://ex.com").equals("/"));
+
+        // A summary must carry endpoint shapes and parameter NAMES, but never a value or a cookie.
+        HttpRequestResponse a = rr(
+                req("GET", "https://ex.com/users/1042/orders?search=secretval&recordid=9", "ex.com", true,
+                        List.of(h("Cookie", "session=TOPSECRET"))),
+                resp(200, List.of(h("Content-Type", "application/json"), h("Server", "nginx/1.25")), "{}"));
+        String s = AttackSurface.summarize(List.of(a), 150);
+        check("scope: path normalized in summary", s.contains("/users/{id}/orders"));
+        check("scope: param names present", s.contains("search") && s.contains("recordid"));
+        check("scope: needs-session marked", s.contains("[needs session]"));
+        check("scope: tech captured", s.contains("nginx"));
+        check("scope: host listed", s.contains("ex.com"));
+        check("scope: query VALUE not leaked", !s.contains("secretval"));
+        check("scope: cookie VALUE not leaked", !s.contains("TOPSECRET"));
+        check("scope: empty traffic explained", AttackSurface.summarize(List.of(), 150).contains("No endpoints"));
     }
 
     // ---- assertions ----
