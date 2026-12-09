@@ -68,7 +68,8 @@ public final class AiSettingsDialog {
                 + " environment variable instead, so the key is not written to disk.");
         maxTokens.setToolTipText("Longest reply, in tokens. Leave blank to let the provider decide (best for "
                 + "models that think before answering, where a small cap can be used up before any answer).");
-        temperature.setToolTipText("Blank uses the provider default. Lower is more focused; 0.2 suits security use.");
+        temperature.setToolTipText("Blank sends 0 on the review, discovery and test tasks, so their answers repeat, "
+                + "and the provider default on chat and explanations. Lower is more focused; 0.2 suits security use.");
         jsonMode.setToolTipText("Ask the provider for strict JSON (response_format) on the review, discovery "
                 + "and test tasks so replies parse reliably. Turn off only if your endpoint rejects it.");
 

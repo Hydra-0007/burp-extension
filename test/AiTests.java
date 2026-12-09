@@ -641,9 +641,12 @@ public final class AiTests {
             responseBody = reply("{\"probes\":[{\"purpose\":\"p\",\"request\":\"GET / HTTP/1.1\\nHost: a\"}]}");
             check("proposeTests parses object-wrapped probes",
                     AiTasks.proposeTests(snapshot(base, "k"), null, 5).size() == 1);
-            responseBody = reply("{\"findings\":[{\"issue\":\"X\",\"severity\":\"low\"}]}");
+            // A lead must quote the exchange it was read from, so the exchange carries the quoted text.
+            HttpRequestResponse quoted = exchange("GET /api/orders?debug=true HTTP/1.1\r\nHost: ex.com\r\n\r\n");
+            responseBody = reply("{\"findings\":[{\"issue\":\"X\",\"severity\":\"low\","
+                    + "\"evidence\":\"/api/orders?debug=true\"}]}");
             check("discover parses object-wrapped findings",
-                    AiTasks.discover(snapshot(base, "k"), null).size() == 1);
+                    AiTasks.discover(snapshot(base, "k"), quoted).size() == 1);
         } finally {
             server.stop(0);
         }

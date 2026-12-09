@@ -11,8 +11,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Sends a chat-completion request to an OpenAI-compatible endpoint and returns the reply text. Uses the
@@ -25,6 +28,22 @@ public final class AiClient {
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(90);
     private static final Duration LIST_TIMEOUT = Duration.ofSeconds(10);
     private static final int MAX_ERROR_CHARS = 300;
+
+    /**
+     * The temperature sent with the JSON tasks (review, find issues, test probes) when the user left
+     * Temperature blank. Those tasks classify an exchange and quote evidence rather than write prose, so the
+     * same input should give the same answer. At a provider's default (often 0.8 to 1) a model invents a
+     * different set of leads, with different titles, on every run.
+     */
+    static final double JSON_TASK_TEMPERATURE = 0.0;
+
+    /**
+     * Endpoint and model pairs that rejected {@link #JSON_TASK_TEMPERATURE}. Some reasoning models accept
+     * only their default temperature and answer HTTP 400 to any other value. After the first such answer the
+     * request is retried without a temperature, and none is sent to that model again while the extension is
+     * loaded, so later calls don't pay for a failed request.
+     */
+    private static final Set<String> TEMPERATURE_REJECTED = ConcurrentHashMap.newKeySet();
 
     /**
      * One client is shared across all calls. Building a new {@link HttpClient} per request leaks a
@@ -76,13 +95,48 @@ public final class AiClient {
         return post(cfg, requestBody(cfg, messages, false));
     }
 
+    /**
+     * Sends one system + user prompt. A JSON task with Temperature left blank is sent with
+     * {@link #JSON_TASK_TEMPERATURE}; if the provider rejects that value, the request is sent again without
+     * one (see {@link #TEMPERATURE_REJECTED}).
+     */
     private static String complete(Snapshot cfg, String systemMessage, String userMessage, boolean jsonObject)
             throws AiException {
-        return post(cfg, requestBody(cfg, systemMessage, userMessage, jsonObject));
+        List<ChatMessage> messages = List.of(ChatMessage.system(systemMessage), ChatMessage.user(userMessage));
+        boolean sendDefault = jsonObject && cfg != null && cfg.temperature() == null
+                && !TEMPERATURE_REJECTED.contains(modelKey(cfg));
+        if (!sendDefault) {
+            return post(cfg, requestBody(cfg, messages, jsonObject, null));
+        }
+        HttpResponse<String> response = send(cfg, requestBody(cfg, messages, true, JSON_TASK_TEMPERATURE));
+        if (rejectsTemperature(response)) {
+            TEMPERATURE_REJECTED.add(modelKey(cfg));
+            response = send(cfg, requestBody(cfg, messages, true, null));
+        }
+        return readReply(response, cfg.maxTokens());
+    }
+
+    /** The endpoint and model a temperature rejection applies to. */
+    private static String modelKey(Snapshot cfg) {
+        return cfg.baseUrl().trim().toLowerCase(Locale.ROOT) + " " + cfg.model().trim();
+    }
+
+    /** True for a 400 or 422 answer whose error text names the temperature, as providers reject a value. */
+    private static boolean rejectsTemperature(HttpResponse<String> response) {
+        int status = response.statusCode();
+        String body = response.body();
+        return (status == 400 || status == 422) && body != null
+                && body.toLowerCase(Locale.ROOT).contains("temperature");
     }
 
     /** Validates the configuration, POSTs the body to the chat-completions endpoint, and returns the reply. */
     private static String post(Snapshot cfg, String body) throws AiException {
+        HttpResponse<String> response = send(cfg, body);
+        return readReply(response, cfg.maxTokens());
+    }
+
+    /** Validates the configuration and POSTs the body to the chat-completions endpoint. */
+    private static HttpResponse<String> send(Snapshot cfg, String body) throws AiException {
         if (cfg == null || cfg.baseUrl().isBlank()) {
             throw new AiException("No AI endpoint is configured. Set one in AI \u25be \u2192 Settings...");
         }
@@ -98,9 +152,8 @@ public final class AiClient {
             request.header("Authorization", "Bearer " + cfg.apiKey());
         }
 
-        HttpResponse<String> response;
         try {
-            response = client().send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            return client().send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (java.net.http.HttpConnectTimeoutException e) {
             throw new AiException("Timed out connecting to the AI endpoint. Check the base URL and your network.", e);
         } catch (java.io.IOException e) {
@@ -109,12 +162,15 @@ public final class AiClient {
             Thread.currentThread().interrupt();
             throw new AiException("The AI request was interrupted.", e);
         }
+    }
 
+    /** The reply text of a chat-completions answer, or an {@link AiException} for an error status. */
+    private static String readReply(HttpResponse<String> response, int maxTokens) throws AiException {
         int status = response.statusCode();
         if (status < 200 || status >= 300) {
             throw new AiException("The AI provider returned HTTP " + status + ": " + errorMessage(response.body()));
         }
-        return extractContent(response.body(), cfg.maxTokens());
+        return extractContent(response.body(), maxTokens);
     }
 
     /**
@@ -241,9 +297,19 @@ public final class AiClient {
     /**
      * Builds the chat-completions request body for an arbitrary list of messages. The two-message
      * {@link #requestBody(Snapshot, String, String, boolean)} delegates here, so the single-prompt tasks
-     * and the chat produce the same wire format.
+     * and the chat produce the same wire format. A JSON task gets {@link #JSON_TASK_TEMPERATURE} when the
+     * user set no temperature; a free-text task (chat, explanations) gets none, so the provider decides.
      */
     static String requestBody(Snapshot cfg, List<ChatMessage> messages, boolean jsonObject) {
+        return requestBody(cfg, messages, jsonObject, jsonObject ? JSON_TASK_TEMPERATURE : null);
+    }
+
+    /**
+     * As {@link #requestBody(Snapshot, List, boolean)}, with {@code fallbackTemperature} sent when the user
+     * set no temperature; null sends none. The user's own value always wins.
+     */
+    static String requestBody(Snapshot cfg, List<ChatMessage> messages, boolean jsonObject,
+                              Double fallbackTemperature) {
         StringBuilder b = new StringBuilder(512);
         b.append("{\"model\":").append(Json.quote(cfg.model()));
         b.append(",\"messages\":[");
@@ -263,8 +329,9 @@ public final class AiClient {
             b.append(isOpenAiApi(cfg.baseUrl()) ? ",\"max_completion_tokens\":" : ",\"max_tokens\":")
                     .append(cfg.maxTokens());
         }
-        if (cfg.temperature() != null) {
-            b.append(",\"temperature\":").append(cfg.temperature());
+        Double temperature = cfg.temperature() != null ? cfg.temperature() : fallbackTemperature;
+        if (temperature != null) {
+            b.append(",\"temperature\":").append(temperature);
         }
         b.append(",\"stream\":false}");
         return b.toString();

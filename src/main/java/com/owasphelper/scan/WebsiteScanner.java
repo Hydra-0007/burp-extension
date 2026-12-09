@@ -150,9 +150,10 @@ public final class WebsiteScanner {
      * the Swing thread.
      *
      * <p>Static assets (images, fonts, CSS, and similar) are dropped, because they rarely carry the kind of
-     * logic or access-control issue the AI review looks for. When {@code limit} applies, the items seen
-     * most recently are kept (the tail of Proxy history, then the site map), so a review sees recent
-     * activity rather than the first pages ever captured.</p>
+     * logic or access-control issue the AI review looks for, and so are exchanges with little to review
+     * (see {@link #hasLittleToReview}). When {@code limit} applies, the items seen most recently are kept
+     * (the tail of Proxy history, then the site map), so a review sees recent activity rather than the
+     * first pages ever captured.</p>
      *
      * @param inScopeOnly limit to URLs in Burp's target scope
      * @param limit       at most this many items (most recent kept), or all of them if {@code <= 0}
@@ -161,11 +162,11 @@ public final class WebsiteScanner {
         List<HttpRequestResponse> all = collectCaptured(inScopeOnly);
         List<HttpRequestResponse> interesting = new ArrayList<>(all.size());
         for (HttpRequestResponse rr : all) {
-            if (!isStaticAsset(rr)) {
+            if (!isStaticAsset(rr) && !hasLittleToReview(rr)) {
                 interesting.add(rr);
             }
         }
-        // If everything was a static asset, fall back to the full list rather than returning nothing.
+        // If everything was skipped, fall back to the full list rather than returning nothing.
         List<HttpRequestResponse> pool = interesting.isEmpty() ? all : interesting;
         if (limit > 0 && pool.size() > limit) {
             return new ArrayList<>(pool.subList(pool.size() - limit, pool.size()));
@@ -181,6 +182,29 @@ public final class WebsiteScanner {
             }
             String ext = extensionOf(rr.request().url());
             return ext != null && STATIC_ASSET_EXTENSIONS.contains(ext);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * True for exchanges with little for the AI to review: {@code OPTIONS} requests (CORS preflights), 3xx
+     * answers (redirects and 304 Not Modified) and 404 pages. They carry no application data, so a model
+     * asked to list problems in them tends to make one up.
+     */
+    private static boolean hasLittleToReview(HttpRequestResponse rr) {
+        try {
+            if (rr == null || rr.request() == null) {
+                return false;
+            }
+            if ("OPTIONS".equalsIgnoreCase(safeMethod(rr.request()))) {
+                return true;
+            }
+            if (rr.response() == null) {
+                return false;
+            }
+            int status = rr.response().statusCode();
+            return (status >= 300 && status < 400) || status == 404;
         } catch (RuntimeException e) {
             return false;
         }

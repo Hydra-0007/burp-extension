@@ -320,8 +320,8 @@ to the target, **except "Analyze & test a request"**, which actively sends reque
 - **Review listed findings** — triage the whole list, marking each as likely real, likely a false positive, or
   uncertain, in a new **AI** column.
 - **Find issues in captured traffic** — read the captured requests for problems the fixed checks miss,
-  including possible logic/access-control flaws (IDOR, authorization gaps), and add them as leads tagged
-  `[AI]`.
+  including logic/access-control flaws (IDOR, authorization gaps) the response shows, and add them as leads
+  tagged `[AI]`, each with the quote from the traffic it rests on.
 - **Build a test request** — write a request that would confirm a finding, ready to send to Repeater.
 - **Chat about a finding** — hold a back-and-forth conversation about one finding and its request/response in
   the **AI Chat** tab, with follow-up questions. Reads only; the conversation is saved in the Burp project
@@ -366,8 +366,11 @@ Open **AI ▾ → Settings...** on the **OWASP Top 10** tab and fill in:
   that clearly and tells you to raise or clear the cap. A number is still useful for a local model, to stop a
   slow machine producing a very long reply (the local presets suggest `1024`). Sent to OpenAI's own API as
   `max_completion_tokens` and to every other provider as `max_tokens`.
-- **Temperature** — blank uses the provider default; lower is more focused (`0.2` suits security work). Must
-  be between 0 and 2.
+- **Temperature** — blank sends `0` on the review, issue-discovery and test-probe tasks, so the same request
+  gives the same answer instead of a new set of leads each run, and leaves chat and explanations to the
+  provider default. If a model accepts only its own default temperature (some reasoning models answer HTTP
+  400 to any other value), the extension retries without one and stops sending it to that model. A value you
+  type applies to every task; lower is more focused (`0.2` suits security work). Must be between 0 and 2.
 - **Request strict JSON from the model** — on by default. The review, issue-discovery and test-request tasks
   ask the provider to reply with strict JSON (the OpenAI-compatible `response_format` field) so the reply is
   parsed reliably rather than scraped out of prose. Providers that don't recognise the field ignore it; turn
@@ -399,16 +402,29 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
 - **Find issues in captured traffic:** choose **AI ▾ → Find issues in captured traffic**. The AI reads the
   captured requests (optionally in-scope only) and adds anything it spots as a finding tagged `[AI]`, marked
   tentative. These are **leads to confirm**, not confirmed bugs, and can include logic flaws the fixed checks
-  cannot detect.
+  cannot detect. To keep guesses out of the list:
+  - Static files, `OPTIONS` requests, redirects and other 3xx answers, and 404 pages are skipped, since they
+    carry no application data.
+  - Every lead must quote text that is really in the request or response the AI was shown. The quote is
+    listed in the lead's advisory and highlighted in the **Request** or **Response** tab. An access-control or
+    logic lead must quote the response, because an ID in the request proves nothing on its own.
+  - Leads about what the built-in checks already report from the raw traffic (security headers, HSTS, cookie
+    flags, CORS, version banners, framework cookie names), about what one request can't show (rate limiting,
+    brute-force protection, lockout, CSRF, session expiry), "nothing found" notes and Info-level leads are
+    dropped. At most 3 leads are kept per request.
+  - Configuration and outdated-component leads are listed once per host, like the built-in header checks.
+    Other leads are listed once per URL path, and a reworded copy of a lead (for example "Possible IDOR: user
+    id" after "Potential IDOR on user ID") joins the existing row.
 - **Build a test request:** right-click a finding and choose **AI: build a test request**. The suggested raw
   request appears in the **AI analysis** tab; right-click again and choose **Send AI test request to Repeater**
   to open it in Repeater. Review it before sending, and only test targets you are authorized to test.
 - **Analyze a request you noticed:** when you see a suspicious request anywhere in Burp — **Proxy → HTTP
   history**, **Repeater**, **Target → Site map** — right-click it and choose **Extensions → OWASP Top 10
   Helper → Analyze request with AI** (select several rows to analyze them together). The AI reads the request
-  and adds anything it spots to the list as `[AI]` leads, with a summary in the **AI analysis** tab. From a
-  lead you can then **AI: build a test request** to try it in Repeater. It does not send anything to the
-  target; it only reads the request you picked.
+  and adds anything it spots to the list as `[AI]` leads, with a summary in the **AI analysis** tab. The
+  leads follow the same rules as **Find issues in captured traffic** (a quote from the traffic, no built-in
+  topics), but nothing you picked is skipped. From a lead you can then **AI: build a test request** to try it
+  in Repeater. It does not send anything to the target; it only reads the request you picked.
 - **Analyze & test a request (sends traffic):** right-click a request and choose **Extensions → OWASP Top 10
   Helper → Analyze & test ... with AI (sends traffic)**. A dialog shows how many in-scope requests will be
   tested, lets you set **how many requests may be sent this run** (default 3, editable each time, capped at the
@@ -451,8 +467,10 @@ one-shot **Ask AI about this finding**, the chat keeps the back-and-forth, so yo
   except **Analyze & test a request**, which sends requests to the target (in-scope only, after a
   confirmation, capped per run, with non-GET/POST methods blocked by default).
 - Each request contains just one finding (or one captured request, for "Find issues in captured traffic") with
-  its request and response, with **sensitive headers blanked** (`Cookie`, `Set-Cookie`, `Authorization`, CSRF
-  and session headers), **sensitively-named parameters blanked** in the URL query string and in form, JSON,
+  its request and response, with **sensitive headers blanked** (`Cookie`, `Authorization`, CSRF and session
+  headers; `Set-Cookie` keeps the cookie's name and its attributes such as `Secure`, `HttpOnly` and
+  `SameSite`, so the AI can judge them, and loses only the value, as does any attribute that isn't in its
+  expected shape), **sensitively-named parameters blanked** in the URL query string and in form, JSON,
   multipart and XML bodies (for example `password`, `token`, `otp`, `sessionid`, an OAuth `code`, a request
   `signature`), common **secret token shapes redacted** (API keys, bearer tokens, private keys including
   encrypted ones, JWTs), and the messages **truncated**. Reports and prompts never include your full session.
