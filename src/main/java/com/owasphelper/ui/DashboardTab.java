@@ -1834,6 +1834,12 @@ public final class DashboardTab implements FindingListener {
             cookie.setText(secondUser.cookie() == null ? "" : secondUser.cookie());
             authorization.setText(secondUser.authorization() == null ? "" : secondUser.authorization());
         }
+        JButton testButton = new JButton("Test session (sends 2 requests)");
+        testButton.setToolTipText("Re-send one captured logged-in request with this session, and without it, "
+                + "to check the session is valid before you run the whole check");
+        JLabel testStatus = new JLabel(" ");
+        testButton.addActionListener(e -> testSecondUserSession(
+                new AccessControl.SecondUser(cookie.getText().trim(), authorization.getText().trim()), testStatus));
         Object[] message = {
                 "Paste a SECOND account's session. The access check re-sends captured requests with it to see",
                 "whether that user can reach the first user's data (broken access control / IDOR).",
@@ -1843,6 +1849,9 @@ public final class DashboardTab implements FindingListener {
                 new JScrollPane(cookie),
                 "Authorization header value (optional, for example \"Bearer eyJ...\"):",
                 authorization,
+                " ",
+                testButton,
+                testStatus,
         };
         int choice = JOptionPane.showConfirmDialog(dialogParent(), message, "Second user session",
                 JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
@@ -1859,6 +1868,92 @@ public final class DashboardTab implements FindingListener {
             secondUser = candidate;
             logActivity("Second user session set for the access-control check.");
         }
+    }
+
+    /**
+     * Checks the entered session is valid before a whole run, by re-sending one captured, in-scope,
+     * logged-in GET with the session and again with no session, and comparing (see
+     * {@link AccessControl#checkSession}). Updates {@code status} with the verdict. Sends two requests, so it
+     * runs off the EDT and is scope-gated like the full check.
+     */
+    private void testSecondUserSession(AccessControl.SecondUser candidate, JLabel status) {
+        if (candidate.isEmpty()) {
+            status.setText("Enter a Cookie or Authorization value first.");
+            return;
+        }
+        if (webScanner == null) {
+            status.setText("Scanning is not ready yet.");
+            return;
+        }
+        if (!aiTaskRunning.compareAndSet(false, true)) {
+            status.setText("A task is already running. Wait for it to finish.");
+            return;
+        }
+        status.setText("Testing the session...");
+        new SwingWorker<AccessControl.SessionStatus, Void>() {
+            String note = "";
+
+            @Override
+            protected AccessControl.SessionStatus doInBackground() {
+                HttpRequestResponse base = firstAuthenticatedReadOnly();
+                if (base == null) {
+                    note = "no-request";
+                    return null;
+                }
+                HttpRequest request = requestOf(base);
+                HttpRequestResponse withSession = sendModified(base, AccessControl.asSecondUser(request, candidate));
+                if (withSession == null || withSession.response() == null) {
+                    note = "no-response";
+                    return null;
+                }
+                HttpRequestResponse noSession = sendModified(base, AccessControl.asNoAuth(request));
+                HttpResponse noResp = noSession == null ? null : noSession.response();
+                return AccessControl.checkSession(withSession.response(), noResp);
+            }
+
+            @Override
+            protected void done() {
+                aiTaskRunning.set(false);
+                AccessControl.SessionStatus result;
+                try {
+                    result = get();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (ExecutionException ex) {
+                    status.setText("Test failed: " + causeMessage(ex));
+                    return;
+                }
+                if ("no-request".equals(note)) {
+                    status.setText("No in-scope logged-in request captured yet. Browse the target first.");
+                } else if ("no-response".equals(note) || result == null) {
+                    status.setText("Couldn't send the test request (out of scope or a network error).");
+                } else if (result == AccessControl.SessionStatus.ACTIVE) {
+                    status.setText("Session looks ACTIVE (logged in). Good to run.");
+                } else if (result == AccessControl.SessionStatus.INVALID) {
+                    status.setText("Session looks INVALID or EXPIRED (login/denied). Re-copy the cookie.");
+                } else {
+                    status.setText("Couldn't tell (the test page may be public). "
+                            + "Browse a page that needs login, then test again.");
+                }
+                logActivity("Second user session test: "
+                        + ("no-request".equals(note) ? "no logged-in request to test"
+                        : "no-response".equals(note) || result == null ? "could not send"
+                        : result.name().toLowerCase(Locale.ROOT)) + ".");
+            }
+        }.execute();
+    }
+
+    /** The first captured, in-scope, logged-in GET/HEAD/OPTIONS exchange, for the session test, or null. */
+    private HttpRequestResponse firstAuthenticatedReadOnly() {
+        for (HttpRequestResponse rr : webScanner.capturedTraffic(true, ACCESS_CHECK_LIMIT)) {
+            HttpRequest request = requestOf(rr);
+            if (request != null && responseOf(rr) != null && AccessControl.hasAuth(request)
+                    && AccessControl.isReadOnlyMethod(methodOf(request))) {
+                return rr;
+            }
+        }
+        return null;
     }
 
     /**
@@ -1959,6 +2054,8 @@ public final class DashboardTab implements FindingListener {
         SwingWorker<Void, Void> worker = new SwingWorker<>() {
             int skipped;
             int errors;
+            int secondUserTested;   // second-user re-sends that returned a response
+            int secondUserBlocked;  // of those, how many the server refused (a sign the session is dead)
 
             @Override
             protected Void doInBackground() {
@@ -1995,6 +2092,15 @@ public final class DashboardTab implements FindingListener {
                     return; // out of scope or the send failed (logged in sendModified)
                 }
                 tested.incrementAndGet();
+                if (!missingAuth) {
+                    // Track whether the second user's requests are all being refused, which usually means the
+                    // session is expired rather than that access control is working. The no-session test is
+                    // excluded, because it is supposed to be refused.
+                    secondUserTested++;
+                    if (AccessControl.isBlocked(sent.response(), original)) {
+                        secondUserBlocked++;
+                    }
+                }
                 try {
                     AccessControl.Result result = AccessControl.assess(original, sent.response());
                     if (result != AccessControl.Result.NONE) {
@@ -2017,13 +2123,24 @@ public final class DashboardTab implements FindingListener {
                 final int f = found.get();
                 final int sk = skipped;
                 final int er = errors;
+                // Every second-user request refused usually means the session is dead, though a well-locked
+                // app can also refuse everything; word it as a caution, not a verdict.
+                final boolean sessionMaybeExpired = secondUserTested >= 2 && secondUserBlocked == secondUserTested;
                 final String state = cancelled ? "cancelled" : fatal != null ? "failed" : "complete";
                 SwingUtilities.invokeLater(() -> {
                     setScanStatus("Access check " + state + ": re-sent " + t + " request(s), " + f
                             + " finding(s)" + (sk > 0 ? ", " + sk + " skipped" : "")
                             + (er > 0 ? ", " + er + " failed" : "")
+                            + (sessionMaybeExpired ? " - second user's session may be expired" : "")
                             + (fatal != null ? ", stopped: " + fatal : "") + ".");
-                    aiOutput.setText(wrapHtml("<h2>Access-control check</h2><p>Re-sent <b>" + t
+                    String warning = sessionMaybeExpired
+                            ? "<p style='color:#a00;'><b>Every request re-sent as the second user was refused "
+                            + "(login or denied).</b> That is expected if the app enforces access control "
+                            + "everywhere, but it can also mean the second user's session is expired, in which "
+                            + "case real issues were missed. Use <b>Test session</b> in <b>Set second user "
+                            + "session...</b> to check the cookie, then run again.</p>"
+                            : "";
+                    aiOutput.setText(wrapHtml("<h2>Access-control check</h2>" + warning + "<p>Re-sent <b>" + t
                             + "</b> request(s)" + (alsoNoAuth ? " (as a second user and with no session)" : "")
                             + " and added <b>" + f + "</b> finding(s)"
                             + (sk > 0 ? " (" + sk + " skipped: no session, blocked method, or out of scope)" : "")
@@ -2032,6 +2149,18 @@ public final class DashboardTab implements FindingListener {
                             + "\"possible\" one needs you to compare the two responses by hand. The re-sent "
                             + "requests are in Burp's Logger.</p>"));
                     aiOutput.setCaretPosition(0);
+                    if (sessionMaybeExpired) {
+                        JOptionPane.showMessageDialog(dialogParent(),
+                                "Every request re-sent as the second user was refused (login or denied).\n"
+                                        + "This often means the second user's session is expired, so real "
+                                        + "issues may have been missed.\n"
+                                        + "Use Access check > Set second user session... > Test session to "
+                                        + "check the cookie, then run again.\n"
+                                        + "(If the app simply enforces access control everywhere, this is "
+                                        + "expected and you can ignore it.)",
+                                "Access check - second user session may be expired",
+                                JOptionPane.WARNING_MESSAGE);
+                    }
                 });
                 logActivity("Access-control check " + (cancelled ? "cancelled" : fatal != null ? "failed"
                         : "finished") + ": re-sent " + t + ", findings " + f

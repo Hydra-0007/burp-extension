@@ -279,6 +279,30 @@ public class RunChecks {
                 possible.category().name().equals("AUTHENTICATION_FAILURES"));
         check("access: possible MEDIUM/TENTATIVE", possible.severity().name().equals("MEDIUM")
                 && possible.confidence().name().equals("TENTATIVE"));
+
+        // isBlocked(): status and body-based refusal detection, with the baseline comparison.
+        check("access: 403 is blocked", AccessControl.isBlocked(aResp(403, "no"), null));
+        check("access: 'please sign in' body is blocked",
+                AccessControl.isBlocked(aResp(200, "Please sign in to continue"), aResp(200, "welcome alice")));
+        check("access: normal 200 is not blocked",
+                !AccessControl.isBlocked(aResp(200, "welcome alice, order 1042"), null));
+        check("access: denial shared with baseline is not blocked", !AccessControl.isBlocked(
+                aResp(200, "menu: sign in | home"), aResp(200, "menu: sign in | home | profile")));
+
+        // checkSession(): the Test-session verdicts.
+        check("session: with-session refused -> INVALID", AccessControl.checkSession(
+                aResp(401, ""), aResp(401, "")) == AccessControl.SessionStatus.INVALID);
+        check("session: logged-in vs anon-blocked -> ACTIVE", AccessControl.checkSession(
+                aResp(200, "welcome alice, your orders: 1042"), aResp(403, "forbidden"))
+                == AccessControl.SessionStatus.ACTIVE);
+        check("session: logged-in differs from anon -> ACTIVE", AccessControl.checkSession(
+                aResp(200, "welcome alice, your orders: 1042"), aResp(200, "welcome guest, please sign in"))
+                == AccessControl.SessionStatus.ACTIVE);
+        check("session: same as anon (public) -> UNKNOWN", AccessControl.checkSession(
+                aResp(200, "public landing page, same for everyone"),
+                aResp(200, "public landing page, same for everyone")) == AccessControl.SessionStatus.UNKNOWN);
+        check("session: no response -> UNKNOWN",
+                AccessControl.checkSession(null, aResp(200, "x")) == AccessControl.SessionStatus.UNKNOWN);
     }
 
     /** A response with just the fields {@link AccessControl} reads: status and body. */

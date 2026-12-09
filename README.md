@@ -301,7 +301,10 @@ to the target, so use it only where you are authorized.
 
 1. **Set second user session...** — paste a second account's `Cookie` header value (and, if the site uses one,
    its `Authorization` header value). It is kept in memory only, never saved, and used only when you run the
-   check.
+   check. **Test session** here re-sends one captured, logged-in `GET` with the session and again without it,
+   and tells you whether the session looks **active** (logged in), **invalid or expired** (the server returned
+   a login/denied page — re-copy the cookie), or **can't tell** (the test page may be public). Run this first:
+   an expired session makes every request look "blocked", so real issues would be missed.
 2. **Check captured traffic...** — re-sends the captured, in-scope requests that **were themselves
    authenticated** (an anonymous request's page is public, so there's nothing to test). For each it swaps in
    the second user's session and, if you leave the box ticked, also sends the request with **no session** to
@@ -323,6 +326,10 @@ ones under A07), with the re-sent request and response as the evidence. A respon
 into the finding text, so site data stays out of the advisory and any report. These are **leads to confirm**,
 not proof: verify each one. A **Cancel task** button stops a run after the request in progress. The check runs
 in every edition, because it uses Burp's request sending, not the scanner.
+
+If **every** request re-sent as the second user comes back refused, the run warns you: that happens when the
+app enforces access control everywhere (good), but also when the second user's session has expired (so nothing
+could be tested). If you see that warning, use **Test session** to check the cookie and run again.
 
 > Re-sending a request as another user can repeat an action the request performs. Keep the default of
 > `GET`/`HEAD`/`OPTIONS` only unless you understand what the other requests do, and never run this against a
