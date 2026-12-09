@@ -249,7 +249,7 @@ public final class DashboardTab implements FindingListener {
 
         table = new JTable(model);
         table.setRowSorter(sorter);
-        table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
         table.getSelectionModel().addListSelectionListener(e -> {
             if (!e.getValueIsAdjusting()) {
                 showDetails();
@@ -426,11 +426,11 @@ public final class DashboardTab implements FindingListener {
         askAi.addActionListener(e -> askAi(menuRow));
         aiBuildRequest.addActionListener(e -> buildTestRequest(menuRow));
         aiSendRequest.addActionListener(e -> sendAiTestRequest(menuRow));
-        markFalsePositive.addActionListener(e -> markAsFalsePositive(menuRow));
-        unmarkFalsePositive.addActionListener(e -> unmarkFalsePositive(menuRow));
-        markFalsePositive.setToolTipText("Hide this finding, keep it out of reports and new scans, and "
-                + "remember that across restarts");
-        unmarkFalsePositive.setToolTipText("Treat this finding as real again");
+        markFalsePositive.addActionListener(e -> markSelectedFalsePositive(selectedRows()));
+        unmarkFalsePositive.addActionListener(e -> unmarkSelectedFalsePositive(selectedRows()));
+        markFalsePositive.setToolTipText("Hide the selected finding(s), keep them out of reports and new "
+                + "scans, and remember that across restarts");
+        unmarkFalsePositive.setToolTipText("Treat the selected finding(s) as real again");
         menu.add(sendToRepeater);
         menu.add(copyUrl);
         menu.addSeparator();
@@ -444,26 +444,39 @@ public final class DashboardTab implements FindingListener {
             @Override
             public void popupMenuWillBecomeVisible(PopupMenuEvent e) {
                 Point mouse = table.getMousePosition();
-                if (mouse == null) {
-                    menuRow = selectedRow(); // opened from the keyboard
-                } else {
-                    int viewRow = table.rowAtPoint(mouse);
-                    if (viewRow >= 0) {
-                        table.setRowSelectionInterval(viewRow, viewRow);
-                    }
-                    menuRow = viewRow >= 0 ? selectedRow() : null;
+                int viewRow = mouse == null ? table.getSelectedRow() : table.rowAtPoint(mouse);
+                // Right-clicking a row that isn't selected selects just it; right-clicking one of several
+                // already-selected rows keeps the whole selection, so the action applies to all of them.
+                if (mouse != null && viewRow >= 0 && !table.isRowSelected(viewRow)) {
+                    table.setRowSelectionInterval(viewRow, viewRow);
                 }
+                menuRow = viewRow >= 0 ? model.rowAt(table.convertRowIndexToModel(viewRow)) : null;
+
+                // The single-row actions act on the row under the cursor (the one clicked).
                 sendToRepeater.setEnabled(menuRow != null && hasEvidence(menuRow));
                 copyUrl.setEnabled(menuRow != null && !menuRow.url.isEmpty());
                 askAi.setEnabled(menuRow != null);
                 aiBuildRequest.setEnabled(menuRow != null && hasEvidence(menuRow));
                 aiSendRequest.setEnabled(menuRow != null && menuRow.aiTestRequest != null
                         && hasEvidence(menuRow));
-                // One of the two shows, depending on whether this row is already marked a false positive.
-                boolean marked = menuRow != null && menuRow.falsePositive;
-                markFalsePositive.setVisible(menuRow == null || !marked);
-                markFalsePositive.setEnabled(menuRow != null);
-                unmarkFalsePositive.setVisible(marked);
+
+                // The false-positive actions act on every selected row: offer "Mark" when some aren't marked,
+                // "Not a false positive" when some are, so a mixed selection shows both.
+                int toMark = 0;
+                int toUnmark = 0;
+                for (Row r : selectedRows()) {
+                    if (r.falsePositive) {
+                        toUnmark++;
+                    } else {
+                        toMark++;
+                    }
+                }
+                markFalsePositive.setVisible(toMark > 0);
+                markFalsePositive.setText(toMark > 1
+                        ? "Mark " + toMark + " findings as false positive" : "Mark as false positive");
+                unmarkFalsePositive.setVisible(toUnmark > 0);
+                unmarkFalsePositive.setText(toUnmark > 1
+                        ? "Not false positives (" + toUnmark + ")" : "Not a false positive");
             }
 
             @Override
@@ -1083,50 +1096,78 @@ public final class DashboardTab implements FindingListener {
     }
 
     /**
-     * Marks a finding a false positive: it is hidden from the list, kept out of reports and the AI review,
-     * and not re-listed by a later scan or when the project reopens. Asks for an optional reason. Runs on
-     * the EDT.
+     * Marks every not-yet-marked row in {@code rows} a false positive: each is hidden from the list, kept
+     * out of reports and the AI review, and not re-listed by a later scan or when the project reopens. Asks
+     * once for an optional reason, applied to all. Runs on the EDT.
      */
-    private void markAsFalsePositive(Row row) {
-        if (row == null || row.falsePositive) {
+    private void markSelectedFalsePositive(List<Row> rows) {
+        List<Row> toMark = new ArrayList<>();
+        for (Row r : rows) {
+            if (r != null && !r.falsePositive) {
+                toMark.add(r);
+            }
+        }
+        if (toMark.isEmpty()) {
             return;
         }
-        String reason = JOptionPane.showInputDialog(dialogParent(),
-                "Mark \"" + row.finding.name() + "\" as a false positive.\nReason (optional):",
-                "Mark as false positive", JOptionPane.QUESTION_MESSAGE);
+        String prompt = toMark.size() == 1
+                ? "Mark \"" + toMark.get(0).finding.name() + "\" as a false positive.\nReason (optional):"
+                : "Mark " + toMark.size() + " findings as false positives.\nReason (optional, applied to all):";
+        String reason = JOptionPane.showInputDialog(dialogParent(), prompt, "Mark as false positive",
+                JOptionPane.QUESTION_MESSAGE);
         if (reason == null) {
             return; // cancelled
         }
-        String signature = signatureOf(row.finding, row.host, row.url);
+        String note = reason.strip();
         OffsetDateTime now = OffsetDateTime.now();
-        FalsePositive fp = new FalsePositive(signature, reason.strip(), now, row.host, row.url, row.finding.name());
-        falsePositives.put(signature, fp);
-        row.falsePositive = true;
-        row.fpReason = fp.reason();
-        row.fpMarkedAt = now;
-        store.saveFalsePositive(fp);
-        logActivity("Marked a false positive: " + row.finding.name()
-                + (row.host.isEmpty() ? "" : " on " + row.host)
-                + (fp.reason().isEmpty() ? "" : " (" + fp.reason() + ")") + ".");
+        for (Row row : toMark) {
+            String signature = signatureOf(row.finding, row.host, row.url);
+            FalsePositive fp = new FalsePositive(signature, note, now, row.host, row.url, row.finding.name());
+            falsePositives.put(signature, fp);
+            row.falsePositive = true;
+            row.fpReason = note;
+            row.fpMarkedAt = now;
+            store.saveFalsePositive(fp);
+        }
+        logActivity("Marked " + toMark.size() + " finding" + (toMark.size() == 1 ? "" : "s")
+                + " as false positive" + (note.isEmpty() ? "" : " (" + note + ")") + ".");
         applyFilter();
         showDetails();
     }
 
-    /** Removes a finding's false-positive mark, so it is listed, reported and re-scanned again. EDT only. */
-    private void unmarkFalsePositive(Row row) {
-        if (row == null || !row.falsePositive) {
+    /** Removes the false-positive mark from every marked row in {@code rows}, so they are listed again. EDT. */
+    private void unmarkSelectedFalsePositive(List<Row> rows) {
+        int count = 0;
+        for (Row row : rows) {
+            if (row == null || !row.falsePositive) {
+                continue;
+            }
+            String signature = signatureOf(row.finding, row.host, row.url);
+            falsePositives.remove(signature);
+            row.falsePositive = false;
+            row.fpReason = null;
+            row.fpMarkedAt = null;
+            store.deleteFalsePositive(signature);
+            count++;
+        }
+        if (count == 0) {
             return;
         }
-        String signature = signatureOf(row.finding, row.host, row.url);
-        falsePositives.remove(signature);
-        row.falsePositive = false;
-        row.fpReason = null;
-        row.fpMarkedAt = null;
-        store.deleteFalsePositive(signature);
-        logActivity("Unmarked a false positive: " + row.finding.name()
-                + (row.host.isEmpty() ? "" : " on " + row.host) + ".");
+        logActivity("Unmarked " + count + " false positive" + (count == 1 ? "" : "s") + ".");
         applyFilter();
         showDetails();
+    }
+
+    /** The Row objects for every selected table row, in the table's order. EDT only. */
+    private List<Row> selectedRows() {
+        List<Row> rows = new ArrayList<>();
+        for (int viewRow : table.getSelectedRows()) {
+            Row r = model.rowAt(table.convertRowIndexToModel(viewRow));
+            if (r != null) {
+                rows.add(r);
+            }
+        }
+        return rows;
     }
 
     /** Whether the row's URL is in scope, asking Burp at most once per row until the scope changes. */
