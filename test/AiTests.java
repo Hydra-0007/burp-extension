@@ -279,6 +279,25 @@ public final class AiTests {
         String redactedBody = Redactor.redact(body);
         check("aws key redacted", !redactedBody.contains("AKIAIOSFODNN7EXAMPLE"));
 
+        // Additional secret shapes: GitHub, Stripe and OpenAI tokens, and a session id carried in the path.
+        check("github token redacted", !Redactor.redact(
+                "HTTP/1.1 200 OK\r\n\r\ntoken ghp_0123456789abcdefghijklmnopqrstuvwxyz").contains("ghp_0123456789"));
+        check("github fine-grained PAT redacted", !Redactor.redact(
+                "HTTP/1.1 200 OK\r\n\r\ngithub_pat_ABCDEFGHIJKLMNOPQRSTUV_wxyz0123456789")
+                .contains("github_pat_ABCDEFGHIJKLMNOPQRSTUV"));
+        check("stripe key redacted", !Redactor.redact(
+                "HTTP/1.1 200 OK\r\n\r\nsk_live_abcdefghijklmnop0123456789").contains("sk_live_abcdefghij"));
+        check("openai key redacted", !Redactor.redact(
+                "HTTP/1.1 200 OK\r\n\r\nsk-proj-abcdefghijklmnopqrstuvwxyz0123").contains("sk-proj-abcdefghij"));
+        check("jsessionid in path redacted", !Redactor.redact(
+                "GET /app;jsessionid=0A1B2C3D4E5F6071 HTTP/1.1\r\nHost: ex.com\r\n\r\n").contains("0A1B2C3D4E5F6071"));
+        check("Azure SAS sig value redacted", Redactor.redact(
+                "GET /c/b?sv=2022-11-02&sig=ABC123signaturevalue HTTP/1.1\r\nHost: ex.com\r\n\r\n")
+                .contains("sig=[redacted]"));
+        // A harmless word that merely contains "sig" is not over-redacted.
+        check("'design' not treated as a secret name", Redactor.redact(
+                "GET /p?design=modern HTTP/1.1\r\nHost: ex.com\r\n\r\n").contains("design=modern"));
+
         String big = "H: v\r\n\r\n" + "x".repeat(Redactor.MAX_CHARS + 500);
         String truncated = Redactor.redact(big);
         check("long message truncated", truncated.length() <= Redactor.MAX_CHARS + 20

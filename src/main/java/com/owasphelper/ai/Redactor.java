@@ -46,7 +46,7 @@ public final class Redactor {
             "session", "sessid", "jsessionid", "phpsessid", "bearer", "signature", "signing"};
 
     private static final String[] SENSITIVE_EXACT_TOKENS = {
-            "auth", "pwd", "pass", "sid", "otp", "totp", "mfa", "pin"};
+            "auth", "pwd", "pass", "sid", "otp", "totp", "mfa", "pin", "sig"};
 
     /**
      * Whole parameter/field/header names that are sensitive but whose single token is too generic to add to
@@ -83,6 +83,15 @@ public final class Redactor {
             Pattern.compile("\\bAKIA[0-9A-Z]{16}\\b"),
             Pattern.compile("\\bAIza[0-9A-Za-z_\\-]{35}\\b"),
             Pattern.compile("\\bxox[baprs]-[0-9A-Za-z-]{10,48}\\b"),
+            // GitHub personal-access / OAuth / app tokens and the newer fine-grained "github_pat_" form.
+            Pattern.compile("\\bgh[pousr]_[A-Za-z0-9]{36,}\\b"),
+            Pattern.compile("\\bgithub_pat_[A-Za-z0-9_]{22,}\\b"),
+            // Stripe secret/restricted keys.
+            Pattern.compile("\\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}\\b"),
+            // OpenAI-style secret keys (sk-... and project keys sk-proj-...).
+            Pattern.compile("\\bsk-(?:proj-)?[A-Za-z0-9_\\-]{20,}\\b"),
+            // Session identifiers carried in a URL path/query or a stray line (e.g. ;jsessionid=...).
+            Pattern.compile("(?i)\\b(?:jsessionid|phpsessid|asp\\.net_sessionid|cfid|cftoken)=[A-Za-z0-9._%\\-]{6,}"),
             Pattern.compile("\\beyJ[A-Za-z0-9_\\-]{8,}\\.eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\b")};
 
     private Redactor() {

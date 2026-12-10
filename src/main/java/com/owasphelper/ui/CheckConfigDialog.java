@@ -44,6 +44,8 @@ public final class CheckConfigDialog {
         LABELS.put("directory-listing", "Directory listing enabled");
         LABELS.put("tech-fingerprint-cookie", "Technology fingerprint via cookie name");
         LABELS.put("sensitive-data", "Secrets / sensitive data in body");
+        LABELS.put("debug-page", "Framework debug page / diagnostic endpoint");
+        LABELS.put("open-redirect", "Open redirect (Location from a parameter)");
         LABELS.put(CheckToggle.ACTIVE_XSS_ID, "Reflected XSS probe (active, Burp Pro audits only)");
     }
 
