@@ -124,7 +124,8 @@ public final class ChatSession {
             b.append(",\"severity\":").append(Json.quote(finding.severity().name()));
             b.append(",\"confidence\":").append(Json.quote(finding.confidence().name()));
             b.append(",\"host\":").append(Json.quote(orEmpty(host)));
-            b.append(",\"url\":").append(Json.quote(orEmpty(url)));
+            // Redact tokens carried in the URL (query values, secret shapes) before the finding is sent to the AI.
+            b.append(",\"url\":").append(Json.quote(Redactor.redactUrl(orEmpty(url))));
             b.append(",\"detail\":").append(Json.quote(Html.toPlainText(finding.detail())));
             b.append(",\"remediation\":").append(Json.quote(Html.toPlainText(finding.remediation())));
             any = true;

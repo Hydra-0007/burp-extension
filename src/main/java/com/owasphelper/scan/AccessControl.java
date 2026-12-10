@@ -107,14 +107,24 @@ public final class AccessControl {
         }
     }
 
-    /** The request with the second user's {@code Cookie} and/or {@code Authorization} in place of the originals. */
+    /**
+     * The request re-cast as the second user: their {@code Cookie} and/or {@code Authorization} replace the
+     * originals, and <b>any auth header the second user did not supply is removed</b>. Otherwise the first
+     * user's own credential would ride along, so the server would still see the first user and every request
+     * would look like broken access control (a false positive). If the second user needs a header we drop,
+     * their session will simply read as not-active in the session test, which is the correct signal.
+     */
     public static HttpRequest asSecondUser(HttpRequest request, SecondUser user) {
         HttpRequest r = request;
         if (user.cookie() != null && !user.cookie().isBlank()) {
             r = r.withUpdatedHeader("Cookie", user.cookie().trim());
+        } else {
+            r = r.withRemovedHeader("Cookie");
         }
         if (user.authorization() != null && !user.authorization().isBlank()) {
             r = r.withUpdatedHeader("Authorization", user.authorization().trim());
+        } else {
+            r = r.withRemovedHeader("Authorization");
         }
         return r;
     }
@@ -149,6 +159,17 @@ public final class AccessControl {
             return Result.CONFIRMED;
         }
         return lengthRatio(a, b) >= POSSIBLE_LENGTH_RATIO ? Result.POSSIBLE : Result.NONE;
+    }
+
+    /**
+     * True when the endpoint is <b>public</b>: a client with no session received the first user's data
+     * ({@code noSession} is a success with the same body as {@code original}). A page like this served to the
+     * second user is not broken access control, because anyone can already read it, so the caller must not
+     * raise a second-user finding for it. Uses the strict {@link Result#CONFIRMED} match (identical bodies bar
+     * whitespace), so a mere similar-size page does not suppress a real lead.
+     */
+    public static boolean servedWithoutSession(HttpResponse original, HttpResponse noSession) {
+        return noSession != null && assess(original, noSession) == Result.CONFIRMED;
     }
 
     /**

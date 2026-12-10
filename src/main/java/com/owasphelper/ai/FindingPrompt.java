@@ -42,7 +42,9 @@ public final class FindingPrompt {
         b.append(",\"severity\":").append(Json.quote(finding.severity().name()));
         b.append(",\"confidence\":").append(Json.quote(finding.confidence().name()));
         b.append(",\"host\":").append(Json.quote(host == null ? "" : host));
-        b.append(",\"url\":").append(Json.quote(url == null ? "" : url));
+        // Redact sensitive query values and secret shapes in the URL before it is sent to the provider, so a
+        // token carried in the URL (for example ?access_token=... or a session id) does not leave the machine.
+        b.append(",\"url\":").append(Json.quote(Redactor.redactUrl(url == null ? "" : url)));
         b.append(",\"detail\":").append(Json.quote(Html.toPlainText(finding.detail())));
         b.append(",\"remediation\":").append(Json.quote(Html.toPlainText(finding.remediation())));
         b.append(",\"evidence\":{");
