@@ -227,6 +227,7 @@ public class RunChecks {
         check("disabled check is skipped", countName(cookieOff, "Cookie without") == 0);
         check("other checks still run when one is disabled", countName(cookieOff, "Missing ") >= 1);
 
+        newChecksTests();
         accessControlChecks();
         scopeChecks();
 
@@ -235,6 +236,94 @@ public class RunChecks {
         if (failed > 0) {
             System.exit(1);
         }
+    }
+
+    // ---- debug pages, weak CSP and open redirect ----
+
+    private static void newChecksTests() {
+        OwaspPassiveScanCheck scan = new OwaspPassiveScanCheck(Checks.all(), null, null,
+                () -> OwaspEdition.OWASP_2025);
+        List<HttpHeader> html = List.of(h("Content-Type", "text/html"));
+
+        // Debug pages: Werkzeug (High), phpinfo, Django; and a plain mention of a framework is not flagged.
+        List<OwaspFinding> werk = run(scan, req("GET", "https://ex.com/x", "ex.com", true, List.of()),
+                resp(500, html, "<html><body>Werkzeug Debugger<div>The debugger caught an exception</div>"
+                        + "<div class=pin-container>Console Locked</div></body></html>"));
+        check("debug: Werkzeug debugger flagged", countName(werk, "Werkzeug interactive debugger") == 1);
+        check("debug: Werkzeug is High", werk.stream().anyMatch(f -> f.name().contains("Werkzeug")
+                && f.severity().name().equals("HIGH")));
+
+        List<OwaspFinding> php = run(scan, req("GET", "https://ex.com/info.php", "ex.com", true, List.of()),
+                resp(200, html, "<html><head><title>phpinfo()</title></head><body>PHP Version 8.2.1 "
+                        + "Configuration</body></html>"));
+        check("debug: phpinfo flagged", countName(php, "phpinfo() output exposed") == 1);
+
+        List<OwaspFinding> dj = run(scan, req("GET", "https://ex.com/boom", "ex.com", true, List.of()),
+                resp(500, html, "<html><body>You're seeing this error because you have DEBUG = True in your "
+                        + "Django settings</body></html>"));
+        check("debug: Django debug page flagged", countName(dj, "Django debug page") == 1);
+
+        List<OwaspFinding> plain = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html"),
+                        h("Content-Security-Policy", "default-src 'self'"),
+                        h("X-Content-Type-Options", "nosniff"), h("Referrer-Policy", "no-referrer"),
+                        h("Permissions-Policy", "geolocation=()"),
+                        h("Strict-Transport-Security", "max-age=31536000")),
+                        "<html>We use the Werkzeug library in our stack.</html>"));
+        check("debug: plain framework mention not flagged", countName(plain, "debugger") == 0
+                && countName(plain, "Werkzeug") == 0);
+
+        // Spring Actuator JSON.
+        List<OwaspFinding> act = run(scan, req("GET", "https://ex.com/actuator", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "application/vnd.spring-boot.actuator.v3+json")),
+                        "{\"_links\":{\"self\":{\"href\":\"/actuator\"},\"env\":{\"href\":\"/actuator/env\"}}}"));
+        check("debug: Spring Actuator flagged", countName(act, "Spring Boot Actuator") == 1);
+
+        // Weak CSP: unsafe-inline in script-src is reported; a solid policy is not.
+        List<OwaspFinding> weakCsp = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html"),
+                        h("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'"),
+                        h("X-Content-Type-Options", "nosniff"), h("Referrer-Policy", "no-referrer"),
+                        h("Permissions-Policy", "geolocation=()"),
+                        h("Strict-Transport-Security", "max-age=31536000")),
+                        "<html>ok</html>"));
+        check("csp: unsafe-inline flagged weak", countName(weakCsp, "Weak Content-Security-Policy") == 1);
+        check("csp: present CSP is not 'missing'", countName(weakCsp, "Missing Content-Security-Policy") == 0);
+
+        List<OwaspFinding> wildCsp = run(scan, req("GET", "https://ex.com/", "ex.com", true, List.of()),
+                resp(200, List.of(h("Content-Type", "text/html"),
+                        h("Content-Security-Policy", "script-src *"),
+                        h("X-Content-Type-Options", "nosniff"), h("Referrer-Policy", "no-referrer"),
+                        h("Permissions-Policy", "geolocation=()"),
+                        h("Strict-Transport-Security", "max-age=31536000")),
+                        "<html>ok</html>"));
+        check("csp: wildcard script-src flagged weak", countName(wildCsp, "Weak Content-Security-Policy") == 1);
+
+        // Open redirect: an external-capable target taken from a redirect parameter is a lead; a same-site
+        // relative target and a non-redirect parameter are not.
+        List<OwaspFinding> orExt = run(scan,
+                req("GET", "https://ex.com/go?next=https://evil.example/x", "ex.com", true, List.of(),
+                        param(HttpParameterType.URL, "next", "https://evil.example/x")),
+                resp(302, List.of(h("Location", "https://evil.example/x")), ""));
+        check("redirect: external target via next flagged", countName(orExt, "open redirect via next") == 1);
+
+        List<OwaspFinding> orRel = run(scan,
+                req("GET", "https://ex.com/go?next=/dashboard", "ex.com", true, List.of(),
+                        param(HttpParameterType.URL, "next", "/dashboard")),
+                resp(302, List.of(h("Location", "/dashboard")), ""));
+        check("redirect: same-site relative target not flagged", countName(orRel, "open redirect") == 0);
+
+        List<OwaspFinding> orNonParam = run(scan,
+                req("GET", "https://ex.com/go?q=hello", "ex.com", true, List.of(),
+                        param(HttpParameterType.URL, "q", "hello")),
+                resp(302, List.of(h("Location", "https://evil.example/x")), ""));
+        check("redirect: non-redirect parameter not flagged", countName(orNonParam, "open redirect") == 0);
+
+        List<OwaspFinding> orNo302 = run(scan,
+                req("GET", "https://ex.com/go?next=https://evil.example/x", "ex.com", true, List.of(),
+                        param(HttpParameterType.URL, "next", "https://evil.example/x")),
+                resp(200, List.of(h("Content-Type", "text/html")), "<html>ok</html>"));
+        check("redirect: no finding without a 3xx+Location", countName(orNo302, "open redirect") == 0);
     }
 
     // ---- two-user access-control check ----

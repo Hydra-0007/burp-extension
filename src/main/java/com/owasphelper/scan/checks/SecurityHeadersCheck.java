@@ -48,6 +48,30 @@ public final class SecurityHeadersCheck implements Check {
                     .remediation("<p>Define a restrictive policy such as <code>default-src 'self'</code> and tighten "
                             + "it per application needs. Avoid <code>unsafe-inline</code> and <code>unsafe-eval</code>.</p>")
                     .build());
+        } else if (!isBlank(csp)) {
+            // CSP is present but may be weak. Report the specific weaknesses once, so a policy that exists but
+            // doesn't actually stop inline script isn't mistaken for solid protection.
+            List<String> weaknesses = cspWeaknesses(csp);
+            if (!weaknesses.isEmpty()) {
+                StringBuilder detail = new StringBuilder("<p>The response sets a "
+                        + "<code>Content-Security-Policy</code>, but it has weaknesses that reduce its protection "
+                        + "against cross-site scripting (XSS):</p><ul>");
+                for (String w : weaknesses) {
+                    detail.append("<li>").append(w).append("</li>");
+                }
+                detail.append("</ul>");
+                findings.add(OwaspFinding.of(OwaspCategory.SECURITY_MISCONFIGURATION, "Weak Content-Security-Policy")
+                        .severity(AuditIssueSeverity.LOW)
+                        .confidence(AuditIssueConfidence.FIRM)
+                        .detail(detail.toString())
+                        .remediation("<p>Remove <code>unsafe-inline</code> and <code>unsafe-eval</code> (use nonces "
+                                + "or hashes for any inline script) and avoid wildcard (<code>*</code>) script "
+                                + "sources. Consider <code>object-src 'none'</code> and <code>base-uri 'self'</code> "
+                                + "as extra hardening.</p>")
+                        .responseMarkers(Http.markersForIgnoreCase(ctx.responseString,
+                                "Content-Security-Policy", 1))
+                        .build());
+            }
         }
 
         String xcto = Http.headerValue(ctx.responseHeaders, "X-Content-Type-Options");
@@ -105,5 +129,70 @@ public final class SecurityHeadersCheck implements Check {
 
     private static boolean isBlank(String s) {
         return s == null || s.isBlank();
+    }
+
+    /**
+     * The weaknesses in a present CSP, in plain HTML phrases, or an empty list for a solid policy. Focuses on
+     * what actually defeats XSS protection in the script-governing directive (script-src, falling back to
+     * default-src): {@code unsafe-inline} and {@code unsafe-eval} let injected script run, a bare wildcard
+     * source lets script load from any origin, and the absence of either directive leaves script unrestricted.
+     * Hardening nits that don't let script run on an otherwise strong policy (for example a missing
+     * {@code base-uri}) are deliberately left out to avoid noise.
+     */
+    private static List<String> cspWeaknesses(String csp) {
+        String lower = csp.toLowerCase(Locale.ROOT);
+        List<String> weaknesses = new ArrayList<>();
+        String scriptDirective = hasDirective(lower, "script-src") ? "script-src"
+                : hasDirective(lower, "default-src") ? "default-src" : null;
+        if (scriptDirective == null) {
+            weaknesses.add("No <code>script-src</code> or <code>default-src</code> directive, so script sources "
+                    + "are not restricted.");
+            return weaknesses;
+        }
+        String scriptValue = directiveValue(lower, scriptDirective);
+        if (scriptValue.contains("'unsafe-inline'")) {
+            weaknesses.add("<code>" + scriptDirective + "</code> allows <code>'unsafe-inline'</code>, so injected "
+                    + "inline script still runs.");
+        }
+        if (scriptValue.contains("'unsafe-eval'")) {
+            weaknesses.add("<code>" + scriptDirective + "</code> allows <code>'unsafe-eval'</code>.");
+        }
+        if (containsWildcardSource(scriptValue)) {
+            weaknesses.add("<code>" + scriptDirective + "</code> allows a wildcard (<code>*</code>) source, so "
+                    + "script can be loaded from any origin.");
+        }
+        return weaknesses;
+    }
+
+    private static boolean hasDirective(String lowerCsp, String directive) {
+        for (String part : lowerCsp.split(";")) {
+            if (part.trim().equals(directive) || part.trim().startsWith(directive + " ")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String directiveValue(String lowerCsp, String directive) {
+        for (String part : lowerCsp.split(";")) {
+            String p = part.trim();
+            if (p.equals(directive)) {
+                return "";
+            }
+            if (p.startsWith(directive + " ")) {
+                return p.substring(directive.length() + 1).trim();
+            }
+        }
+        return "";
+    }
+
+    /** True when a directive's source list contains a bare {@code *} (not {@code *.example.com}). */
+    private static boolean containsWildcardSource(String value) {
+        for (String source : value.split("\\s+")) {
+            if (source.equals("*")) {
+                return true;
+            }
+        }
+        return false;
     }
 }

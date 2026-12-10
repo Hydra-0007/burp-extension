@@ -23,7 +23,7 @@ lists.
 
 | Check | ID | OWASP 2025 (2021) | Typical severity | Notes |
 |---|---|---|---|---|
-| Missing CSP / `X-Content-Type-Options` / clickjacking / `Referrer-Policy` / `Permissions-Policy` | `security-headers` | A02 Security Misconfiguration (A05) | Low / Info | HTML responses only |
+| Missing CSP / `X-Content-Type-Options` / clickjacking / `Referrer-Policy` / `Permissions-Policy`, and a **weak CSP** (`unsafe-inline`/`unsafe-eval`/wildcard script source) when one is set | `security-headers` | A02 Security Misconfiguration (A05) | Low / Info | HTML responses only |
 | HSTS missing, ignored (no valid `max-age`), disabled (`max-age=0`) or short `max-age` | `hsts` | A04 Cryptographic Failures (A02) | Low / Info | HTTPS responses |
 | Cookie without `Secure` | `cookie-security` | A04 Cryptographic Failures (A02) | Medium / Low | `Secure` checked on HTTPS |
 | Cookie without `HttpOnly` / `SameSite` | `cookie-security` | A02 Security Misconfiguration (A05) | Medium / Low | session-named cookies rated higher; CSRF token cookies (`XSRF-TOKEN`, `csrftoken`) skip the `HttpOnly` check because page script must read them |
@@ -38,6 +38,8 @@ lists.
 | Directory listing enabled | `directory-listing` | A02 Security Misconfiguration (A05) | Medium | autoindex pages |
 | Technology fingerprint via cookie name | `tech-fingerprint-cookie` | A03 Software Supply Chain Failures (A06) | Info | `PHPSESSID`, `JSESSIONID`, … |
 | Secret / sensitive data in body | `sensitive-data` | A04 Cryptographic Failures (A02) | High / Low | private keys, AWS/Slack keys = High; Google API keys and JWTs = Low (Google keys are often public by design, e.g. Firebase) |
+| Framework debug page / diagnostic endpoint enabled (Werkzeug debugger, Django `DEBUG=True`, Laravel Ignition, `phpinfo()`, Spring Actuator) | `debug-page` | A02 Security Misconfiguration (A05) | High / Medium | Werkzeug interactive debugger = High (possible RCE); others Medium |
+| Open redirect: `Location` built from a request parameter (`next`, `url`, `redirect`, …) | `open-redirect` | A01 Broken Access Control (A01) | Low (tentative) | only when the value is an external-capable URL; confirm with an off-site origin |
 
 ### Active check (Burp Pro audits only)
 
@@ -616,8 +618,9 @@ one-shot **Ask AI about this finding**, the chat keeps the back-and-forth, so yo
   `SameSite`, so the AI can judge them, and loses only the value, as does any attribute that isn't in its
   expected shape), **sensitively-named parameters blanked** in the URL query string and in form, JSON,
   multipart and XML bodies (for example `password`, `token`, `otp`, `sessionid`, an OAuth `code`, a request
-  `signature`), common **secret token shapes redacted** (API keys, bearer tokens, private keys including
-  encrypted ones, JWTs), and the messages **truncated**. The finding's own **URL is redacted the same way**
+  `signature`, an Azure `sig`), common **secret token shapes redacted** (API keys, bearer tokens, private
+  keys including encrypted ones, JWTs, GitHub/Stripe/OpenAI key formats, and session ids such as a
+  `jsessionid` carried in the path), and the messages **truncated**. The finding's own **URL is redacted the same way**
   (sensitive query values and secret shapes blanked) on every AI feature and in exported reports, so a token
   in the URL never leaves the machine. Reports and prompts never include your full session. This applies even
   with a local model, because an AI-suggested finding's text can be exported to a report.
