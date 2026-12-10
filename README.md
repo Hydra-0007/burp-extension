@@ -325,6 +325,12 @@ How a pair of responses is judged:
 - **Close but not identical** (both a success, similar size) → a tentative lead to compare by hand (Burp
   Comparer helps), because the tool can't be sure.
 
+Before a second-user match is reported as broken access control, the request is also sent with **no session**:
+if that anonymous request receives the same data, the endpoint is simply **public** (a pricing page, an SPA
+shell, a public API), so no finding is raised. The second user's session is applied by **replacing** the
+request's `Cookie` and `Authorization`; any auth header the second user didn't supply is **removed**, so the
+first user's own credential never rides along and makes every endpoint look vulnerable.
+
 Findings go to the **OWASP Top 10** tab like any other (access-control ones under A01, missing-authentication
 ones under A07), with the re-sent request and response as the evidence. A response's body is **never** copied
 into the finding text, so site data stays out of the advisory and any report. These are **leads to confirm**,
@@ -381,7 +387,10 @@ selected in the drop-down.
   `findingCount`. Times are ISO 8601 with the UTC offset.
 
 Reports never contain the raw requests or responses, so cookies and tokens from the traffic stay out of the
-file. Finding text can include values from the tested site, so the HTML report carries a
+file. The finding's `URL` has its sensitive query values and secret token shapes redacted too (for example a
+`?access_token=` or a session id in the URL becomes `[redacted]`), while ordinary parameters such as `?q=` and
+`?page=` are kept, so a token carried in the URL doesn't leak into an exported report. Finding text can include
+values from the tested site, so the HTML report carries a
 Content-Security-Policy that blocks scripts, and CSV cells that start with `=`, `+`, `-`, `@`, a tab or a
 carriage return get a leading `'` so spreadsheets don't run them as formulas.
 
@@ -566,8 +575,11 @@ appears next to **Export report** in the AI Scope window.
   builds probe requests, the extension **sends them to the target**, and the AI judges each response, adding
   `[AI test]` leads with the sent request and response as evidence (the proof highlighted). Only **in-scope**
   requests are tested, sent requests go through Burp and show in **Logger** (not in Proxy history, which only
-  records traffic through the proxy listener), and a **Cancel task** button stops the run. This actively
-  attacks the target — use it only where you are authorized.
+  records traffic through the proxy listener), and a **Cancel task** button stops the run. Each probe is
+  **pinned to the request you picked**: the extension forces the original method, path and `Host` onto it, so
+  the AI can vary only the query, headers and body and cannot send your session to a different endpoint or
+  virtual host even if the target's own response tries to steer it there. This actively attacks the target —
+  use it only where you are authorized.
 
 ### Chat about a finding
 
@@ -605,8 +617,10 @@ one-shot **Ask AI about this finding**, the chat keeps the back-and-forth, so yo
   expected shape), **sensitively-named parameters blanked** in the URL query string and in form, JSON,
   multipart and XML bodies (for example `password`, `token`, `otp`, `sessionid`, an OAuth `code`, a request
   `signature`), common **secret token shapes redacted** (API keys, bearer tokens, private keys including
-  encrypted ones, JWTs), and the messages **truncated**. Reports and prompts never include your full session.
-  This applies even with a local model, because an AI-suggested finding's text can be exported to a report.
+  encrypted ones, JWTs), and the messages **truncated**. The finding's own **URL is redacted the same way**
+  (sensitive query values and secret shapes blanked) on every AI feature and in exported reports, so a token
+  in the URL never leaves the machine. Reports and prompts never include your full session. This applies even
+  with a local model, because an AI-suggested finding's text can be exported to a report.
 - When you send an AI-built test request to Repeater, the redacted `Cookie` and `Authorization` header values
   and redacted query-string values (for example `?api_key=`) are restored from the original request, so the
   test runs authenticated. The body can still be redacted or truncated, so review it before sending.

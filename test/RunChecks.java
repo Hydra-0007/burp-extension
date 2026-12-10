@@ -305,6 +305,18 @@ public class RunChecks {
                 aResp(200, "public landing page, same for everyone")) == AccessControl.SessionStatus.UNKNOWN);
         check("session: no response -> UNKNOWN",
                 AccessControl.checkSession(null, aResp(200, "x")) == AccessControl.SessionStatus.UNKNOWN);
+
+        // servedWithoutSession(): is the endpoint public? Gates the second-user finding so a public page
+        // (served the same with no session) is not reported as broken access control.
+        String pricing = "public pricing page, identical for everyone who visits";
+        check("public: identical with no session -> public", AccessControl.servedWithoutSession(
+                aResp(200, pricing), aResp(200, pricing)));
+        check("public: no-session blocked -> not public", !AccessControl.servedWithoutSession(
+                aResp(200, "welcome alice, your orders: 1042"), aResp(403, "forbidden")));
+        check("public: no-session different -> not public", !AccessControl.servedWithoutSession(
+                aResp(200, "welcome alice, your orders: 1042"), aResp(200, "welcome guest, please sign in")));
+        check("public: no no-session response -> not public",
+                !AccessControl.servedWithoutSession(aResp(200, pricing), null));
     }
 
     /** A response with just the fields {@link AccessControl} reads: status and body. */

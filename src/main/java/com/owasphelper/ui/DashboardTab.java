@@ -1921,6 +1921,8 @@ public final class DashboardTab implements FindingListener {
         Object[] message = {
                 "The AI will build test requests and SEND them to the target, then judge the responses.",
                 "This sends REAL traffic (possible attack payloads). Only test targets you are authorized to test.",
+                "Each probe stays on the picked request's method, path and host; only its query, headers and",
+                "body can change, so it cannot jump to another endpoint with your session.",
                 " ",
                 "In scope and will be tested: " + inScope.size() + " request" + (inScope.size() == 1 ? "" : "s")
                         + " on " + (hosts.isEmpty() ? "the target host" : String.join(", ", hosts)) + ".",
@@ -2039,7 +2041,8 @@ public final class DashboardTab implements FindingListener {
      */
     private HttpRequestResponse sendProbe(HttpRequestResponse base, AiTasks.Probe probe, boolean destructiveOk) {
         try {
-            if (base.httpService() == null) {
+            HttpRequest original = requestOf(base);
+            if (base.httpService() == null || original == null) {
                 return null;
             }
             // The AI saw only redacted evidence, so restore real auth headers and query values, then make the
@@ -2051,6 +2054,12 @@ public final class DashboardTab implements FindingListener {
             // could not see stays "[redacted]"). Resync Content-Length to the real body, or the server reads
             // too many or too few bytes and the request hangs.
             request = withSyncedContentLength(request);
+            // Keep the probe on the original endpoint: the AI may change query, headers and body, but not the
+            // verb, the path or the Host. The AI reads the target's response first, so target-controlled text
+            // could otherwise steer it to a different, dangerous path (for example POST /account/delete) that
+            // carries the restored session, or to another virtual host on the same server through a changed
+            // Host header. Pinning all three keeps a probe to the request the user actually picked.
+            request = constrainToOriginalEndpoint(request, original);
             String url = request.url();
             if (url == null || !isInScope(url)) {
                 logActivity("AI test skipped (out of scope): " + probe.purpose());
@@ -2066,6 +2075,39 @@ public final class DashboardTab implements FindingListener {
             logActivity("AI test request could not be sent: " + e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * Pins an AI-written probe to the endpoint of the request the user picked: the original method, the
+     * original path (the AI's query string is kept, since query fuzzing is a legitimate probe) and the
+     * original {@code Host} header. This stops a prompt-injected AI from turning a read into a write, from
+     * jumping to an unrelated path with the restored session, or from redirecting the request to another
+     * virtual host on the same server. The network destination is already fixed to {@code base.httpService()}
+     * by the caller; this fixes what the server sees.
+     */
+    private static HttpRequest constrainToOriginalEndpoint(HttpRequest aiRequest, HttpRequest original) {
+        HttpRequest r = aiRequest;
+        String method = original.method();
+        if (method != null && !method.isEmpty()) {
+            r = r.withMethod(method);
+        }
+        String aiPath = r.path() == null ? "" : r.path();
+        int q = aiPath.indexOf('?');
+        String aiQuery = q >= 0 ? aiPath.substring(q) : "";
+        String originalPath = original.path() == null ? "" : original.path();
+        int oq = originalPath.indexOf('?');
+        String originalPathNoQuery = oq >= 0 ? originalPath.substring(0, oq) : originalPath;
+        if (!originalPathNoQuery.isEmpty()) {
+            r = r.withPath(originalPathNoQuery + aiQuery);
+        }
+        String host = com.owasphelper.util.Http.headerValue(original.headers(), "Host");
+        if (host == null || host.isBlank()) {
+            host = original.httpService() != null ? original.httpService().host() : null;
+        }
+        if (host != null && !host.isBlank()) {
+            r = r.withUpdatedHeader("Host", host.trim());
+        }
+        return r;
     }
 
     /**
@@ -2265,6 +2307,8 @@ public final class DashboardTab implements FindingListener {
                 "This sends REAL traffic to the target. Only test targets you are authorized to test.",
                 " ",
                 "Only in-scope requests that were authenticated are tested, GET/HEAD/OPTIONS unless you allow more.",
+                "When the second user sees the same page, the request is also sent with no session to rule out a",
+                "public page, so public pages are not reported as broken access control.",
                 "Up to " + ACCESS_CHECK_LIMIT + " requests are tested; sent requests appear in Burp's Logger.",
                 " ",
                 alsoNoAuthBox,
@@ -2357,34 +2401,80 @@ public final class DashboardTab implements FindingListener {
                         skipped++;
                         continue;
                     }
-                    checkOne(base, AccessControl.asSecondUser(request, user), original, false);
-                    if (alsoNoAuth && !unloaded && !Thread.currentThread().isInterrupted()) {
-                        checkOne(base, AccessControl.asNoAuth(request), original, true);
+
+                    // No-session probe. Sent when the user asked for the missing-authentication test; either
+                    // way its response tells a public endpoint (served to anyone) from a protected one, which
+                    // gates the second-user finding below. null until it has been sent; then TRUE/FALSE.
+                    Boolean publicEndpoint = null;
+                    if (alsoNoAuth) {
+                        HttpRequestResponse noSessionSent = sendModified(base, AccessControl.asNoAuth(request));
+                        if (noSessionSent != null && noSessionSent.response() != null) {
+                            tested.incrementAndGet();
+                            publicEndpoint =
+                                    AccessControl.servedWithoutSession(original, noSessionSent.response());
+                            // A no-session response that carries the first user's data is missing authentication.
+                            report(base, original, noSessionSent, true);
+                        }
                     }
+
+                    // Second user: re-send with their session and compare.
+                    HttpRequestResponse secondUserSent =
+                            sendModified(base, AccessControl.asSecondUser(request, user));
+                    if (secondUserSent == null || secondUserSent.response() == null) {
+                        skipped++;
+                    } else {
+                        tested.incrementAndGet();
+                        // Track whether the second user's requests are all being refused, which usually means
+                        // the session is expired rather than that access control is working.
+                        secondUserTested++;
+                        if (AccessControl.isBlocked(secondUserSent.response(), original)) {
+                            secondUserBlocked++;
+                        }
+                        AccessControl.Result result;
+                        try {
+                            result = AccessControl.assess(original, secondUserSent.response());
+                        } catch (RuntimeException ex) {
+                            result = AccessControl.Result.NONE;
+                            errors++;
+                        }
+                        if (result != AccessControl.Result.NONE) {
+                            // A second user seeing the same data is broken access control only if an anonymous
+                            // client could NOT. Confirm the endpoint isn't simply public before reporting; send
+                            // the no-session probe now if the missing-auth test above didn't already.
+                            if (publicEndpoint == null) {
+                                HttpRequestResponse ns = sendModified(base, AccessControl.asNoAuth(request));
+                                if (ns != null && ns.response() != null) {
+                                    tested.incrementAndGet();
+                                    publicEndpoint = AccessControl.servedWithoutSession(original, ns.response());
+                                } else {
+                                    publicEndpoint = Boolean.FALSE; // can't check: don't hide a possible issue
+                                }
+                            }
+                            if (Boolean.TRUE.equals(publicEndpoint)) {
+                                logActivity("Access check: " + urlOf(base) + " is served without a session "
+                                        + "(public), so the second user's matching response is not a finding.");
+                            } else {
+                                try {
+                                    onFinding(AccessControl.finding(false, result, original,
+                                                    secondUserSent.response()),
+                                            hostOf(base), urlOf(base), secondUserSent);
+                                    found.incrementAndGet();
+                                } catch (RuntimeException ex) {
+                                    errors++;
+                                }
+                            }
+                        }
+                    }
+
                     SwingUtilities.invokeLater(() -> setScanStatus("Access check: re-sent " + tested.get()
                             + " request(s), " + found.get() + " finding(s)..."));
                 }
                 return null;
             }
 
-            /** Sends one modified request, compares it with the original, and lists a finding if it matches. */
-            private void checkOne(HttpRequestResponse base, HttpRequest modified, HttpResponse original,
-                                  boolean missingAuth) {
-                HttpRequestResponse sent = sendModified(base, modified);
-                if (sent == null) {
-                    skipped++;
-                    return; // out of scope or the send failed (logged in sendModified)
-                }
-                tested.incrementAndGet();
-                if (!missingAuth) {
-                    // Track whether the second user's requests are all being refused, which usually means the
-                    // session is expired rather than that access control is working. The no-session test is
-                    // excluded, because it is supposed to be refused.
-                    secondUserTested++;
-                    if (AccessControl.isBlocked(sent.response(), original)) {
-                        secondUserBlocked++;
-                    }
-                }
+            /** Lists a finding when a re-sent response matched the first user's. {@code missingAuth} picks A07. */
+            private void report(HttpRequestResponse base, HttpResponse original, HttpRequestResponse sent,
+                                boolean missingAuth) {
                 try {
                     AccessControl.Result result = AccessControl.assess(original, sent.response());
                     if (result != AccessControl.Result.NONE) {

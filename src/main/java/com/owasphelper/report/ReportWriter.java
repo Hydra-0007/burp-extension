@@ -1,6 +1,7 @@
 package com.owasphelper.report;
 
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
+import com.owasphelper.ai.Redactor;
 import com.owasphelper.model.OwaspCategory;
 import com.owasphelper.model.OwaspEdition;
 import com.owasphelper.model.OwaspFinding;
@@ -128,7 +129,8 @@ public final class ReportWriter {
                         .append(Html.escape(f.name())).append("</h3>\n<table class=\"facts\">\n")
                         .append(fact("Confidence", readable(f.confidence().name())))
                         .append(fact("Host", e.host()))
-                        .append("<tr><th>URL</th><td class=\"url\">").append(Html.escape(e.url())).append("</td></tr>\n")
+                        .append("<tr><th>URL</th><td class=\"url\">")
+                        .append(Html.escape(Redactor.redactUrl(e.url()))).append("</td></tr>\n")
                         .append(fact("First seen", e.firstSeen().format(READABLE)))
                         .append("</table>\n")
                         // detail and remediation are the checks' own HTML, with traffic values escaped
@@ -153,7 +155,8 @@ public final class ReportWriter {
         for (ReportEntry e : entries) {
             OwaspFinding f = e.finding();
             row(c, f.category().code(edition), f.category().title(edition), readable(f.severity().name()),
-                    readable(f.confidence().name()), f.name(), e.host(), e.url(), e.firstSeen().format(READABLE),
+                    readable(f.confidence().name()), f.name(), e.host(), Redactor.redactUrl(e.url()),
+                    e.firstSeen().format(READABLE),
                     Html.toPlainText(f.detail()), Html.toPlainText(f.remediation()));
         }
         return c.toString();
@@ -199,7 +202,7 @@ public final class ReportWriter {
             field(j, 3, "confidence", readable(f.confidence().name()), true);
             field(j, 3, "issue", f.name(), true);
             field(j, 3, "host", e.host(), true);
-            field(j, 3, "url", e.url(), true);
+            field(j, 3, "url", Redactor.redactUrl(e.url()), true);
             field(j, 3, "firstSeen", e.firstSeen().format(ISO_SECONDS), true);
             field(j, 3, "detail", Html.toPlainText(f.detail()), true);
             field(j, 3, "remediation", Html.toPlainText(f.remediation()), false);

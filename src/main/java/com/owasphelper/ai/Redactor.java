@@ -27,7 +27,7 @@ import java.util.regex.Pattern;
  * AI-suggested findings, which can be written to an exported report. Keeping credentials out of the
  * prompt keeps them out of those reports too.</p>
  */
-final class Redactor {
+public final class Redactor {
 
     static final int MAX_CHARS = 4000;
 
@@ -161,7 +161,7 @@ final class Redactor {
      * line is redacted. For the "URL:" line of a prompt, which would otherwise carry the raw query string
      * (for example {@code ?access_token=...}) past the redaction of the request itself.
      */
-    static String redactUrl(String url) {
+    public static String redactUrl(String url) {
         if (url == null || url.isEmpty()) {
             return url;
         }
