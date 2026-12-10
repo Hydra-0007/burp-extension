@@ -43,8 +43,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
- * The "AI Scope" detail tab: a recon report over the whole in-scope captured traffic, plus a chat about the
- * scope for testing ideas.
+ * The AI Scope page: a recon report over the whole in-scope captured traffic, plus a chat about the scope for
+ * testing ideas. It opens in its own window (see {@link ScopeWindow}) from the "AI Scope" button on the OWASP
+ * Top 10 toolbar.
  *
  * <p>Beyond the report and chat it offers: a <b>Focus endpoint</b> drop-down that pulls one endpoint's
  * redacted request/response into the chat context (drill-down); a <b>Test checklist</b> button; an
@@ -82,6 +83,9 @@ public final class ScopePanel {
         /** Starts the scope analysis (dialog, traffic, optional crawl, AI); calls back the panel when done. */
         void analyzeScope();
 
+        /** Stops the running scope analysis after the AI call in progress. */
+        void cancelAnalysis();
+
         /** Saves the report, its summary (chat context) and the chat in the Burp project. */
         void persistScope(String report, String summary, List<ChatMessage> chat);
 
@@ -97,6 +101,11 @@ public final class ScopePanel {
     private final JButton analyzeButton = new JButton("Analyze scope");
     private final JButton checklistButton = new JButton("Test checklist");
     private final JButton exportButton = new JButton("Export report");
+    /**
+     * Shown only while an analysis runs. The dashboard's own Cancel button is in Burp's main window, which this
+     * page's window usually covers, so the page has its own.
+     */
+    private final JButton cancelButton = new JButton("Cancel task");
     private final JLabel modelLabel = new JLabel(" ");
     private final JLabel statusLabel = new JLabel(" ");
     private final JEditorPane report = new JEditorPane();
@@ -154,6 +163,9 @@ public final class ScopePanel {
         checklistButton.addActionListener(e -> buildChecklist());
         exportButton.setToolTipText("Save the report (and checklist) as a Markdown, HTML or text file");
         exportButton.addActionListener(e -> exportReport());
+        cancelButton.setToolTipText("Stop the scope analysis after the AI call in progress");
+        cancelButton.setVisible(false);
+        cancelButton.addActionListener(e -> host.cancelAnalysis());
         modelLabel.setForeground(new java.awt.Color(0x55, 0x55, 0x55));
         statusLabel.setForeground(new java.awt.Color(0x55, 0x55, 0x55));
 
@@ -161,6 +173,8 @@ public final class ScopePanel {
         left.add(analyzeButton);
         left.add(checklistButton);
         left.add(exportButton);
+        // Before the status text, so the button doesn't move as the progress text changes length.
+        left.add(cancelButton);
         left.add(statusLabel);
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         right.add(modelLabel);
@@ -269,6 +283,11 @@ public final class ScopePanel {
 
     public void setAnalyzing(boolean analyzing) {
         analyzeButton.setEnabled(!analyzing);
+    }
+
+    /** Shows the Cancel button while the AI analysis runs (not during the crawl, which it can't stop). EDT. */
+    public void setCancelVisible(boolean visible) {
+        cancelButton.setVisible(visible);
     }
 
     /**

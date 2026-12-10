@@ -179,9 +179,6 @@ Select a row to see it in the tabs below the list:
 - **AI Chat**: a back-and-forth conversation with your AI provider about the selected finding and its request
   and response, with quick-question buttons and a **Send request to Repeater** button for any request the AI
   writes (see [Chat about a finding](#chat-about-a-finding)).
-- **AI Scope**: a whole-scope recon view (not tied to the selected row): one click asks the AI to map the
-  in-scope captured traffic into what the application is, its user flows and what is worth testing, then lets
-  you chat about the scope for testing ideas (see [Analyze the scope](#analyze-the-scope-recon--workflow)).
 - **Activity log**: a timestamped record of the background work the dashboard starts, so you can see what the
   extension and the AI are doing. It logs scans and AI tasks when they start, finish or fail, and AI lines
   name the model, so you can tell when finding data was sent to a provider. It does not log every request as
@@ -206,7 +203,9 @@ filter buttons described below, **Show false positives** (see [Marking a false p
 **Scan captured traffic** and **Crawl & scan site...** (see [Scanning on demand](#scanning-on-demand)),
 **Checks...** (see [Turning checks on and off](#turning-checks-on-and-off)),
 **Export...** (see [Exporting a report](#exporting-a-report)), the
-**AI ▾** menu (see [AI assistant](#ai-assistant-optional)), the **Access check ▾** menu (see
+**AI ▾** menu (see [AI assistant](#ai-assistant-optional)), **AI Scope**, which opens a whole-scope recon
+report and chat in its own window (see [Analyze the scope](#analyze-the-scope-recon--workflow)), the
+**Access check ▾** menu (see
 [Access-control check](#access-control-check-two-users)), and **Clear**, which asks for confirmation and then
 removes every finding from the list and, in Burp Pro, from the project.
 
@@ -404,7 +403,7 @@ to the target, **except "Analyze & test a request"**, which actively sends reque
   the **AI Chat** tab, with follow-up questions. Reads only; the conversation is saved in the Burp project
   (see [Chat about a finding](#chat-about-a-finding)).
 - **Analyze the scope** — map the whole in-scope captured traffic into a recon report (what the app is, its
-  flows, what to test) and chat about it for ideas, in the **AI Scope** tab (see
+  flows, what to test) and chat about it for ideas, in the **AI Scope** window (see
   [Analyze the scope](#analyze-the-scope-recon--workflow)). Reads only; sends only the redacted shape, no
   values.
 - **Analyze a specific request** — right-click any request in Burp (Proxy history, Repeater, Site map, ...)
@@ -473,10 +472,14 @@ them. Anthropic is used through its OpenAI-compatible endpoint rather than its n
 
 ### Analyze the scope (recon & workflow)
 
-The **AI Scope** detail tab points the AI at the whole in-scope captured traffic (not one finding) and builds
-a recon picture of the target, then lets you chat about it.
+AI Scope points the AI at the whole in-scope captured traffic (not one finding) and builds a recon picture of
+the target, then lets you chat about it.
 
-Click **Analyze scope**. A dialog offers two ways to get the traffic:
+Click **AI Scope** on the **OWASP Top 10** toolbar. It opens in its own window, so the report and the chat
+have room to read; you can resize or maximise the window, or move it to another screen. Closing the window
+only hides it: the report and chat are still there when you click **AI Scope** again.
+
+In that window, click **Analyze scope**. A dialog offers two ways to get the traffic:
 
 - **Use already-captured in-scope traffic** (default; sends nothing) — summarises what Burp has already
   captured in scope. Browse the target through Burp first so there is something to analyse.
@@ -503,7 +506,7 @@ Buttons by the report:
   grouped by OWASP category), shown under the report.
 - **Export report** — saves the report and checklist as a Markdown, HTML or text file.
 
-Then **chat** about the scope in the same tab. Ask your own questions, or use the quick buttons — *User flows*,
+Then **chat** about the scope in the same window. Ask your own questions, or use the quick buttons — *User flows*,
 *Where to test IDOR*, *Injection points*, *Auth weaknesses*, *Ideas to try*. The **Focus endpoint** drop-down
 pulls one endpoint's (redacted) request and response into the conversation, so you can drill into it; with an
 endpoint focused, **Send request to Repeater** opens a request the AI writes (with the real headers restored
@@ -512,7 +515,8 @@ context. It is **read-only**: it never sends traffic to the target (only the opt
 suggestions are **ideas to confirm**, not proof. Replies are shown as plain text.
 
 In Burp Pro the report and the scope chat are **saved in the project**, so they return when you reopen it (the
-drill-down list is rebuilt the next time you analyse). A long analysis shows a **Cancel task** button.
+drill-down list is rebuilt the next time you analyse). While the AI analysis runs, a **Cancel task** button
+appears next to **Export report** in the AI Scope window.
 
 ### Use it
 
@@ -664,7 +668,8 @@ src/main/java/com/owasphelper/
 │   ├── DashboardTab.java             # Swing suite tab: findings list, message viewers, menu, export, Ask AI
 │   ├── ActivityLog.java              # the "Activity log" tab: timestamped record of scans and AI tasks
 │   ├── ChatPanel.java                # the "AI Chat" tab: per-finding conversation with the AI provider
-│   ├── ScopePanel.java               # the "AI Scope" tab: whole-scope recon report + chat
+│   ├── ScopePanel.java               # the AI Scope page: whole-scope recon report + chat
+│   ├── ScopeWindow.java              # the window the AI Scope page opens in, from the toolbar button
 │   ├── AiContextMenu.java            # right-click "Analyze request with AI" in Proxy, Repeater, Site map
 │   └── AiSettingsDialog.java         # dialog for the AI provider, key and model
 └── util/

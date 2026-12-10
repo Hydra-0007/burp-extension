@@ -753,7 +753,7 @@ public final class AiTasks {
 
     // ---- scope analysis: a recon report and chat from the captured attack surface ----
 
-    /** The rules for the scope chat (the "AI Scope" tab): recon help over the whole captured surface. */
+    /** The rules for the scope chat (the AI Scope window): recon help over the whole captured surface. */
     public static final String SCOPE_CHAT_SYSTEM =
             "You are a web application security assistant chatting with a professional penetration tester who "
                     + "is using Burp Suite against a target they are authorized to test. The conversation is "

@@ -75,6 +75,7 @@ import java.awt.Component;
 import java.awt.HeadlessException;
 import java.awt.Point;
 import java.awt.Toolkit;
+import java.awt.Window;
 import java.awt.datatransfer.StringSelection;
 import java.io.File;
 import java.io.IOException;
@@ -151,6 +152,8 @@ public final class DashboardTab implements FindingListener {
     private final JScrollPane aiScroll;
     private final ChatPanel chatPanel;
     private final ScopePanel scopePanel;
+    /** The window the AI Scope page opens in, from the toolbar's "AI Scope" button. */
+    private final ScopeWindow scopeWindow;
     /** True when Burp has a scanner (Professional), so the scope analysis can offer the crawl option. */
     private boolean crawlAvailable;
     /** Most captured in-scope items the scope analysis reads; {@link AttackSurface} then caps endpoints. */
@@ -281,13 +284,15 @@ public final class DashboardTab implements FindingListener {
         aiScroll = new JScrollPane(aiOutput);
         chatPanel = new ChatPanel(new ChatHost());
         scopePanel = new ScopePanel(new ScopeHost());
+        // AI Scope is about the whole scope, not the selected finding, so it opens in its own window from the
+        // toolbar instead of being one of the detail tabs.
+        scopeWindow = new ScopeWindow(scopePanel.uiComponent(), this::dialogParent, this::applyBurpTheme);
         detailTabs = new JTabbedPane();
         detailTabs.addTab("Advisory", new JScrollPane(advisory));
         detailTabs.addTab("Request", requestViewer.uiComponent());
         detailTabs.addTab("Response", responseViewer.uiComponent());
         detailTabs.addTab("AI analysis", aiScroll);
         detailTabs.addTab("AI Chat", chatPanel.uiComponent());
-        detailTabs.addTab("AI Scope", scopePanel.uiComponent());
         detailTabs.addTab("Activity log", activityLog.uiComponent());
 
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(table), detailTabs);
@@ -362,6 +367,11 @@ public final class DashboardTab implements FindingListener {
         aiMenu.add(aiDiscoverItem);
         aiButton.addActionListener(e -> aiMenu.show(aiButton, 0, aiButton.getHeight()));
 
+        JButton scopeButton = new JButton("AI Scope");
+        scopeButton.setToolTipText("Open the AI Scope page in its own window: a recon report of the in-scope "
+                + "traffic and a chat about what to test");
+        scopeButton.addActionListener(e -> scopeWindow.show());
+
         JButton accessButton = new JButton("Access check \u25be");
         accessButton.setToolTipText("Re-send captured requests as a second user to find broken access "
                 + "control (IDOR). Sends real traffic.");
@@ -401,6 +411,8 @@ public final class DashboardTab implements FindingListener {
         buttons.add(export);
         buttons.add(Box.createHorizontalStrut(6));
         buttons.add(aiButton);
+        buttons.add(Box.createHorizontalStrut(6));
+        buttons.add(scopeButton);
         buttons.add(Box.createHorizontalStrut(6));
         buttons.add(accessButton);
         buttons.add(Box.createHorizontalStrut(6));
@@ -727,15 +739,33 @@ public final class DashboardTab implements FindingListener {
         SwingUtilities.invokeLater(() -> scanStatus.setText(text == null || text.isEmpty() ? " " : text));
     }
 
-    // ---- AI scope analysis (the "AI Scope" tab) ----
+    // ---- AI scope analysis (the AI Scope window) ----
+
+    /**
+     * The parent for dialogs about the scope analysis: the AI Scope window while it is open, so they appear
+     * over it and on its screen, otherwise Burp's main window. EDT.
+     */
+    private Component scopeDialogParent() {
+        Window open = scopeWindow.openWindow();
+        return open != null ? open : dialogParent();
+    }
+
+    /** Applies Burp's current theme to a component outside Burp's own tabs, such as the AI Scope window. */
+    private void applyBurpTheme(Component component) {
+        try {
+            api.userInterface().applyThemeToComponent(component);
+        } catch (RuntimeException | LinkageError e) {
+            // this Burp can't theme it; the window still works with the default look
+        }
+    }
 
     /** Starts the scope analysis: asks about the crawl option, then builds the summary and the report. EDT. */
     private void analyzeScope() {
-        if (!ensureAiConfigured()) {
+        if (!ensureAiConfigured(scopeDialogParent())) {
             return;
         }
         if (webScanner == null) {
-            JOptionPane.showMessageDialog(dialogParent(), "Scanning is not ready yet.", "AI Scope",
+            JOptionPane.showMessageDialog(scopeDialogParent(), "Scanning is not ready yet.", "AI Scope",
                     JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -767,21 +797,21 @@ public final class DashboardTab implements FindingListener {
         message.add(labeled("Start URL for crawl:", seedField));
         message.add(" ");
         message.add(deepBox);
-        if (JOptionPane.showConfirmDialog(dialogParent(), message.toArray(), "AI Scope analysis",
+        if (JOptionPane.showConfirmDialog(scopeDialogParent(), message.toArray(), "AI Scope analysis",
                 JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE) != JOptionPane.OK_OPTION) {
             return;
         }
         boolean crawl = crawlFirst.isSelected();
         String seedUrl = seedField.getText().trim();
         if (crawl && seedUrl.isEmpty()) {
-            JOptionPane.showMessageDialog(dialogParent(), "Enter a start URL to crawl from.", "AI Scope",
+            JOptionPane.showMessageDialog(scopeDialogParent(), "Enter a start URL to crawl from.", "AI Scope",
                     JOptionPane.WARNING_MESSAGE);
             return;
         }
         final boolean deep = deepBox.isSelected();
         scopePanel.setModel(aiSettings.snapshot().model());
         scopePanel.setAnalyzing(true);
-        detailTabs.setSelectedComponent(scopePanel.uiComponent());
+        scopeWindow.show(); // already open when started from its Analyze button; brings it to the front
         if (!crawl) {
             startScopeAnalyze(deep);
             return;
@@ -815,8 +845,9 @@ public final class DashboardTab implements FindingListener {
     private void startScopeAnalyze(boolean deep) {
         if (!aiTaskRunning.compareAndSet(false, true)) {
             scopePanel.setAnalyzing(false);
-            JOptionPane.showMessageDialog(dialogParent(), "An AI task is already running. Wait for it to finish.",
-                    "AI Scope", JOptionPane.INFORMATION_MESSAGE);
+            JOptionPane.showMessageDialog(scopeDialogParent(),
+                    "An AI task is already running. Wait for it to finish.", "AI Scope",
+                    JOptionPane.INFORMATION_MESSAGE);
             return;
         }
         final AiSettings.Snapshot cfg = aiSettings.snapshot();
@@ -859,6 +890,7 @@ public final class DashboardTab implements FindingListener {
                 aiTaskRunning.set(false);
                 finishAiTask();
                 scopePanel.setAnalyzing(false);
+                scopePanel.setCancelVisible(false);
                 try {
                     AttackSurface.Surface surface = get();
                     if (surface == null) {
@@ -888,6 +920,7 @@ public final class DashboardTab implements FindingListener {
             }
         };
         startAiTask(analyzeWorker);
+        scopePanel.setCancelVisible(true); // the AI Scope window's own Cancel button
         analyzeWorker.execute();
     }
 
@@ -1574,14 +1607,19 @@ public final class DashboardTab implements FindingListener {
 
     /** True if an AI provider is set up; otherwise offers to open the settings and returns false. */
     private boolean ensureAiConfigured() {
+        return ensureAiConfigured(dialogParent());
+    }
+
+    /** As {@link #ensureAiConfigured()}, with its dialogs opened over {@code parent}. */
+    private boolean ensureAiConfigured(Component parent) {
         if (aiSettings.isConfigured()) {
             return true;
         }
-        int choice = JOptionPane.showConfirmDialog(dialogParent(),
+        int choice = JOptionPane.showConfirmDialog(parent,
                 "No AI provider is set up yet. Open AI settings now?", "AI",
                 JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE);
         if (choice == JOptionPane.YES_OPTION) {
-            AiSettingsDialog.open(dialogParent(), aiSettings);
+            AiSettingsDialog.open(parent, aiSettings);
         }
         return false;
     }
@@ -2759,6 +2797,7 @@ public final class DashboardTab implements FindingListener {
         }
         chatPanel.shutdown();
         scopePanel.shutdown();
+        scopeWindow.dispose(); // Burp removes its own tabs on unload, but not a window the extension opened
     }
 
     private static String hostOf(HttpRequestResponse rr) {
@@ -2941,9 +2980,11 @@ public final class DashboardTab implements FindingListener {
      * Sends a raw request the AI wrote in the chat to Repeater. Loads the finding's evidence off the EDT to
      * recover the target service and to restore the real {@code Cookie}/{@code Authorization} headers and
      * query-string values the AI only saw redacted, and ensures the request is well-formed so Repeater doesn't
-     * hang on a missing blank line. Mirrors {@link #sendAiTestRequest(Row)}.
+     * hang on a missing blank line. Mirrors {@link #sendAiTestRequest(Row)}. Any error is shown over
+     * {@code parent}, the window the request was sent from.
      */
-    private void sendChatRequestToRepeater(Supplier<HttpRequestResponse> loader, String rawRequest, String tabName) {
+    private void sendChatRequestToRepeater(Supplier<HttpRequestResponse> loader, String rawRequest, String tabName,
+                                           Component parent) {
         if (rawRequest == null || rawRequest.isBlank()) {
             return;
         }
@@ -2965,7 +3006,7 @@ public final class DashboardTab implements FindingListener {
                     ev = null;
                 }
                 if (ev == null || ev.httpService() == null) {
-                    JOptionPane.showMessageDialog(dialogParent(),
+                    JOptionPane.showMessageDialog(parent,
                             "No target service is known for this finding, so the request can't be sent.",
                             "Send request to Repeater", JOptionPane.INFORMATION_MESSAGE);
                     return;
@@ -2981,7 +3022,7 @@ public final class DashboardTab implements FindingListener {
                     logActivity("Sent AI chat request to Repeater"
                             + (tabName == null || tabName.isBlank() ? "" : " for \"" + tabName + "\"") + ".");
                 } catch (RuntimeException e) {
-                    JOptionPane.showMessageDialog(dialogParent(),
+                    JOptionPane.showMessageDialog(parent,
                             "Could not build the request to send: " + e.getMessage(),
                             "Send request to Repeater", JOptionPane.ERROR_MESSAGE);
                 }
@@ -2989,11 +3030,14 @@ public final class DashboardTab implements FindingListener {
         }.execute();
     }
 
-    /** Bridges the AI Scope tab to the dashboard's AI settings, analysis orchestration and Activity log. */
+    /**
+     * Bridges the AI Scope page to the dashboard's AI settings, analysis orchestration and Activity log. Its
+     * dialogs open over the AI Scope window.
+     */
     private final class ScopeHost implements ScopePanel.Host {
         @Override
         public boolean ensureAiConfigured() {
-            return DashboardTab.this.ensureAiConfigured();
+            return DashboardTab.this.ensureAiConfigured(scopeDialogParent());
         }
 
         @Override
@@ -3008,12 +3052,17 @@ public final class DashboardTab implements FindingListener {
 
         @Override
         public Component dialogParent() {
-            return DashboardTab.this.dialogParent();
+            return scopeDialogParent();
         }
 
         @Override
         public void analyzeScope() {
             DashboardTab.this.analyzeScope();
+        }
+
+        @Override
+        public void cancelAnalysis() {
+            cancelAiTask();
         }
 
         @Override
@@ -3029,7 +3078,7 @@ public final class DashboardTab implements FindingListener {
         @Override
         public void sendScopeRequestToRepeater(Supplier<HttpRequestResponse> loader, String rawRequest,
                                                String tabName) {
-            sendChatRequestToRepeater(loader, rawRequest, tabName);
+            sendChatRequestToRepeater(loader, rawRequest, tabName, scopeDialogParent());
         }
     }
 
@@ -3063,7 +3112,8 @@ public final class DashboardTab implements FindingListener {
         @Override
         public void sendChatRequestToRepeater(Supplier<HttpRequestResponse> evidenceLoader, String rawRequest,
                                               String tabName) {
-            DashboardTab.this.sendChatRequestToRepeater(evidenceLoader, rawRequest, tabName);
+            DashboardTab.this.sendChatRequestToRepeater(evidenceLoader, rawRequest, tabName,
+                    DashboardTab.this.dialogParent());
         }
 
         @Override
