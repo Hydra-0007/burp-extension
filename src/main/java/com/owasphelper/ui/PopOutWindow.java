@@ -14,34 +14,37 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * The window the AI Scope page opens in, from the "AI Scope" button on the OWASP Top 10 toolbar. A window of
- * its own gives the recon report and the scope chat room to read, instead of a small tab under the findings
- * list, and it can be maximised or moved to another screen.
+ * A pop-out window hosting one panel, used for the parts of the extension that want room of their own rather
+ * than a small tab under the findings list — the AI Scope page and the ad-hoc "Send to AI chat" conversation.
+ * The window can be resized, maximised or moved to another screen.
  *
- * <p>One window is created on first use and reused. Closing it only hides it, and the report and chat live in
- * the {@link ScopePanel}, so they are still there when the window is opened again.</p>
+ * <p>One frame is created on first use and reused. Closing it only hides it, so the panel's state is kept for
+ * the next time it is opened. It opens at most of Burp's window size, centred on Burp, with Burp's icon and
+ * current theme.</p>
  *
  * <p>Use it on the Swing event dispatch thread, except {@link #dispose()}, which is safe from any thread.</p>
  */
-final class ScopeWindow {
+final class PopOutWindow {
 
-    static final String TITLE = "AI Scope - OWASP Top 10 Helper";
-    /** How much of Burp's main window the AI Scope window covers when it first opens. */
+    /** How much of Burp's main window this window covers when it first opens. */
     private static final double SIZE_SHARE = 0.8;
     private static final int MIN_WIDTH = 800;
     private static final int MIN_HEIGHT = 600;
 
+    private final String title;
     private final Component page;
     private final Supplier<Component> burpWindow;
     private final Consumer<Component> theme;
     private JFrame frame;
 
     /**
-     * @param page       the AI Scope page; it must not be added to any other container
+     * @param title      the window title
+     * @param page       the panel to host; it must not be added to any other container
      * @param burpWindow Burp's main window, to place and size this window and reuse its icon
      * @param theme      applies Burp's current theme to a component, so the window looks like the rest of Burp
      */
-    ScopeWindow(Component page, Supplier<Component> burpWindow, Consumer<Component> theme) {
+    PopOutWindow(String title, Component page, Supplier<Component> burpWindow, Consumer<Component> theme) {
+        this.title = title;
         this.page = page;
         this.burpWindow = burpWindow;
         this.theme = theme;
@@ -63,7 +66,7 @@ final class ScopeWindow {
         frame.toFront();
     }
 
-    /** The window while it is open, to parent the AI Scope page's dialogs on; null while it is closed. */
+    /** The window while it is open, to parent the hosted panel's dialogs on; null while it is closed. */
     Window openWindow() {
         return frame != null && frame.isShowing() ? frame : null;
     }
@@ -79,7 +82,7 @@ final class ScopeWindow {
     }
 
     private JFrame create() {
-        JFrame f = new JFrame(TITLE);
+        JFrame f = new JFrame(title);
         f.setDefaultCloseOperation(WindowConstants.HIDE_ON_CLOSE);
         f.getContentPane().add(page, BorderLayout.CENTER);
         Window owner = windowOf(burpWindow.get());
