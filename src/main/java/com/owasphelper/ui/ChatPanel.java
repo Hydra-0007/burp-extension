@@ -124,6 +124,11 @@ public final class ChatPanel {
     private Supplier<HttpRequestResponse> evidenceLoader;
     /** The last raw HTTP request found in an AI reply, enabling "Send request to Repeater". */
     private String lastAiRequest;
+    /**
+     * True when the chat is about an ad-hoc request the user sent from Burp's right-click menu, rather than a
+     * dashboard finding. Then there is no finding, the "Finding" context box is off, and nothing is persisted.
+     */
+    private boolean adHoc;
 
     public ChatPanel(Host host) {
         this.host = host;
@@ -257,6 +262,7 @@ public final class ChatPanel {
     /** Shows the chat for the selected finding, loading any saved conversation once, off the Swing thread. */
     public void showFinding(String rowId, OwaspFinding finding, String host0, String url, OwaspEdition edition,
                             ChatSession session, Supplier<HttpRequestResponse> evidenceLoader) {
+        this.adHoc = false;
         this.rowId = rowId;
         this.finding = finding;
         this.host0 = host0;
@@ -281,8 +287,35 @@ public final class ChatPanel {
         }
     }
 
+    /**
+     * Shows an ad-hoc chat about a request the user sent from Burp's right-click menu (not a dashboard
+     * finding). The request and its response are the conversation's context; the finding box is off and the
+     * chat is memory-only. Each call starts a fresh conversation about the given request.
+     */
+    public void showRequest(String label, String url, OwaspEdition edition, ChatSession session,
+                            Supplier<HttpRequestResponse> evidenceLoader) {
+        this.adHoc = true;
+        this.rowId = null;
+        this.finding = null;
+        this.host0 = "";
+        this.url = url;
+        this.edition = edition;
+        this.session = session;
+        this.evidenceLoader = evidenceLoader;
+        this.lastAiRequest = null;
+        sendToRepeaterButton.setEnabled(false);
+        aboutLabel.setText("About request: " + (label == null ? "" : label));
+        setModelLabel();
+        setEnabled(true);
+        // There is no finding to send, so turn that context box off and leave Request/Response on.
+        includeFinding.setSelected(false);
+        includeFinding.setEnabled(false);
+        renderTranscript();
+    }
+
     /** Clears the panel when no finding is selected. */
     public void clearTarget() {
+        this.adHoc = false;
         this.rowId = null;
         this.finding = null;
         this.session = null;
@@ -335,7 +368,7 @@ public final class ChatPanel {
     }
 
     private void send(String question) {
-        if (finding == null || session == null) {
+        if (session == null || (finding == null && !adHoc)) {
             return;
         }
         String text = question == null ? "" : question.strip();
@@ -380,7 +413,9 @@ public final class ChatPanel {
         final boolean inclReq = includeRequest.isSelected();
         final boolean inclResp = includeResponse.isSelected();
         final Supplier<HttpRequestResponse> loader = evidenceLoader;
-        host.logActivity("AI chat: question sent to " + cfg.model() + " about \"" + f.name() + "\".");
+        // The finding is null for an ad-hoc request chat, so log by the URL instead of a finding name.
+        final String subject = f != null ? f.name() : (u == null || u.isBlank() ? "a request" : u);
+        host.logActivity("AI chat: question sent to " + cfg.model() + " about \"" + subject + "\".");
 
         worker = new SwingWorker<>() {
             @Override
@@ -405,12 +440,12 @@ public final class ChatPanel {
                     String reply = get();
                     s.addAssistant(reply);
                     host.persistChat(id, s);
-                    host.logActivity("AI chat: reply received about \"" + f.name() + "\".");
+                    host.logActivity("AI chat: reply received about \"" + subject + "\".");
                     if (showing) {
                         renderTranscript();
                     }
                 } catch (CancellationException ex) {
-                    host.logActivity("AI chat: reply cancelled about \"" + f.name() + "\".");
+                    host.logActivity("AI chat: reply cancelled about \"" + subject + "\".");
                     if (showing) {
                         renderTranscript();
                     }
@@ -420,7 +455,7 @@ public final class ChatPanel {
                     Throwable cause = ex.getCause();
                     String msg = cause == null ? ex.toString()
                             : (cause.getMessage() == null ? cause.toString() : cause.getMessage());
-                    host.logActivity("AI chat: request failed about \"" + f.name() + "\": " + msg);
+                    host.logActivity("AI chat: request failed about \"" + subject + "\": " + msg);
                     if (showing) {
                         renderError(msg);
                     }
@@ -464,10 +499,11 @@ public final class ChatPanel {
     }
 
     private void sendLastRequestToRepeater() {
-        if (lastAiRequest == null || lastAiRequest.isBlank() || finding == null) {
+        if (lastAiRequest == null || lastAiRequest.isBlank() || (finding == null && !adHoc)) {
             return;
         }
-        host.sendChatRequestToRepeater(evidenceLoader, lastAiRequest, finding.name());
+        String tabName = finding != null ? finding.name() : (url == null || url.isBlank() ? "chat" : url);
+        host.sendChatRequestToRepeater(evidenceLoader, lastAiRequest, tabName);
     }
 
     private static int budgetFor(AiSettings.Snapshot cfg) {
@@ -567,7 +603,7 @@ public final class ChatPanel {
     }
 
     private void setBusyUi(boolean busyNow) {
-        boolean ready = !busyNow && finding != null;
+        boolean ready = !busyNow && (finding != null || adHoc);
         sendButton.setEnabled(ready);
         stopButton.setVisible(busyNow);
         input.setEnabled(ready);

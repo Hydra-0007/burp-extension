@@ -28,14 +28,17 @@ public final class AiContextMenu implements ContextMenuItemsProvider {
 
     private final Analyzer analyzer;
     private final Analyzer tester;
+    private final Analyzer chatSender;
 
     /**
-     * @param analyzer read-only analysis of the picked request(s); sends nothing to the target
-     * @param tester   active analyse-and-test; sends AI-built requests to the target (scope-gated, confirmed)
+     * @param analyzer   read-only analysis of the picked request(s); sends nothing to the target
+     * @param tester     active analyse-and-test; sends AI-built requests to the target (scope-gated, confirmed)
+     * @param chatSender opens the picked request in a standalone AI chat (read-only); sends nothing
      */
-    public AiContextMenu(Analyzer analyzer, Analyzer tester) {
+    public AiContextMenu(Analyzer analyzer, Analyzer tester, Analyzer chatSender) {
         this.analyzer = analyzer;
         this.tester = tester;
+        this.chatSender = chatSender;
     }
 
     @Override
@@ -67,7 +70,14 @@ public final class AiContextMenu implements ContextMenuItemsProvider {
                 + "confirmation), then reports what it finds (OWASP Top 10 Helper).");
         test.addActionListener(e -> tester.analyze(requests));
 
-        return List.of(analyze, test);
+        // 3. Send the request into a standalone AI chat window to discuss it. Read-only; sends nothing.
+        JMenuItem chat = new JMenuItem("Send " + (requests.size() == 1 ? "request" : "first request")
+                + " to AI chat");
+        chat.setToolTipText("Open the request in an AI chat window to discuss it with your AI provider. "
+                + "Read-only: sends nothing to the target (OWASP Top 10 Helper).");
+        chat.addActionListener(e -> chatSender.analyze(requests));
+
+        return List.of(analyze, test, chat);
     }
 
     /**

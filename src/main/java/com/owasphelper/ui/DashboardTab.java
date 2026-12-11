@@ -153,7 +153,10 @@ public final class DashboardTab implements FindingListener {
     private final ChatPanel chatPanel;
     private final ScopePanel scopePanel;
     /** The window the AI Scope page opens in, from the toolbar's "AI Scope" button. */
-    private final ScopeWindow scopeWindow;
+    private final PopOutWindow scopeWindow;
+    /** A standalone chat about a request the user right-clicked "Send to AI chat" on, in its own window. */
+    private final ChatPanel requestChatPanel;
+    private final PopOutWindow chatWindow;
     /** True when Burp has a scanner (Professional), so the scope analysis can offer the crawl option. */
     private boolean crawlAvailable;
     /** Most captured in-scope items the scope analysis reads; {@link AttackSurface} then caps endpoints. */
@@ -286,7 +289,13 @@ public final class DashboardTab implements FindingListener {
         scopePanel = new ScopePanel(new ScopeHost());
         // AI Scope is about the whole scope, not the selected finding, so it opens in its own window from the
         // toolbar instead of being one of the detail tabs.
-        scopeWindow = new ScopeWindow(scopePanel.uiComponent(), this::dialogParent, this::applyBurpTheme);
+        scopeWindow = new PopOutWindow("AI Scope - OWASP Top 10 Helper", scopePanel.uiComponent(),
+                this::dialogParent, this::applyBurpTheme);
+        // A separate chat for a request the user right-clicked "Send to AI chat" on. It is not tied to a
+        // dashboard finding, so it gets its own ChatPanel and window and is not saved in the project.
+        requestChatPanel = new ChatPanel(new RequestChatHost());
+        chatWindow = new PopOutWindow("AI Chat - OWASP Top 10 Helper", requestChatPanel.uiComponent(),
+                this::dialogParent, this::applyBurpTheme);
         detailTabs = new JTabbedPane();
         detailTabs.addTab("Advisory", new JScrollPane(advisory));
         detailTabs.addTab("Request", requestViewer.uiComponent());
@@ -2887,7 +2896,10 @@ public final class DashboardTab implements FindingListener {
         }
         chatPanel.shutdown();
         scopePanel.shutdown();
-        scopeWindow.dispose(); // Burp removes its own tabs on unload, but not a window the extension opened
+        requestChatPanel.shutdown();
+        // Burp removes its own tabs on unload, but not a window the extension opened.
+        scopeWindow.dispose();
+        chatWindow.dispose();
     }
 
     private static String hostOf(HttpRequestResponse rr) {
@@ -3210,6 +3222,106 @@ public final class DashboardTab implements FindingListener {
         public Component dialogParent() {
             return DashboardTab.this.dialogParent();
         }
+    }
+
+    /**
+     * Bridges the standalone "Send to AI chat" conversation (its own window) to the dashboard's AI settings,
+     * Repeater and Activity log. Unlike {@link ChatHost}, it does <b>not</b> persist: this chat is about an
+     * ad-hoc request, not a saved finding, so there is no row to key it under. Its dialogs open over the chat
+     * window.
+     */
+    private final class RequestChatHost implements ChatPanel.Host {
+        @Override
+        public boolean ensureAiConfigured() {
+            return DashboardTab.this.ensureAiConfigured(chatDialogParent());
+        }
+
+        @Override
+        public AiSettings.Snapshot aiSnapshot() {
+            return aiSettings.snapshot();
+        }
+
+        @Override
+        public void logActivity(String message) {
+            DashboardTab.this.logActivity(message);
+        }
+
+        @Override
+        public void persistChat(String rowId, ChatSession session) {
+            // Ad-hoc request chats are memory-only; nothing is written to the project.
+        }
+
+        @Override
+        public List<ChatMessage> loadPersistedChat(String rowId) {
+            return List.of();
+        }
+
+        @Override
+        public void sendChatRequestToRepeater(Supplier<HttpRequestResponse> evidenceLoader, String rawRequest,
+                                              String tabName) {
+            DashboardTab.this.sendChatRequestToRepeater(evidenceLoader, rawRequest, tabName, chatDialogParent());
+        }
+
+        @Override
+        public Component dialogParent() {
+            return chatDialogParent();
+        }
+    }
+
+    /** The AI Chat window while it is open, so its dialogs appear over it; otherwise Burp's main window. EDT. */
+    private Component chatDialogParent() {
+        Window open = chatWindow.openWindow();
+        return open != null ? open : dialogParent();
+    }
+
+    /**
+     * Opens the standalone AI Chat window on a request the user picked from Burp's right-click menu ("Send to
+     * AI chat"), seeded with that request and its response as the conversation's context. Read-only: the chat
+     * never sends traffic to the target. The conversation is ad-hoc and not saved in the project. Called on
+     * the EDT; the first selected request is used, since a chat is one conversation about one request.
+     */
+    public void sendRequestsToChat(List<HttpRequestResponse> requests) {
+        if (requests == null || requests.isEmpty()) {
+            return;
+        }
+        HttpRequestResponse picked = null;
+        for (HttpRequestResponse rr : requests) {
+            if (requestOf(rr) != null) {
+                picked = rr;
+                break;
+            }
+        }
+        if (picked == null) {
+            JOptionPane.showMessageDialog(dialogParent(), "The selected item has no request to send to chat.",
+                    "Send to AI chat", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        final HttpRequestResponse rr = picked;
+        ChatSession session = new ChatSession();
+        session.markLoadedFromProject(); // ad-hoc: there is nothing saved to load, so the chat is ready at once
+        requestChatPanel.showRequest(requestLabel(rr), urlOf(rr), edition.get(), session, () -> rr);
+        chatWindow.show();
+        logActivity("Sent a request to AI chat: " + requestLabel(rr) + ".");
+    }
+
+    /** A short "METHOD /path" label for a request, for the chat window header and the Activity log. */
+    private static String requestLabel(HttpRequestResponse rr) {
+        HttpRequest request = requestOf(rr);
+        if (request == null) {
+            return "request";
+        }
+        String method = methodOf(request);
+        String path;
+        try {
+            path = request.path() == null ? "" : request.path();
+        } catch (RuntimeException e) {
+            path = "";
+        }
+        String label = (method + " " + path).strip();
+        if (label.isEmpty()) {
+            label = urlOf(rr);
+        }
+        return label.length() > 60 ? label.substring(0, 59) + "\u2026" : label;
     }
 
     private static final class Row {

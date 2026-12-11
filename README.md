@@ -423,6 +423,10 @@ to the target, **except "Analyze & test a request"**, which actively sends reque
   the extension **sends them to the target** (in-scope only, after a confirmation), and the AI judges the
   responses, adding anything it finds as `[AI test]` leads. This is the only AI feature that attacks the
   target, so use it only where you are authorized.
+- **Send a request to AI chat** — right-click any request in Burp and choose **Send request to AI chat** to
+  open it in a standalone chat window and discuss it with your AI provider. Reads only; sends nothing to the
+  target. The conversation is ad-hoc and memory-only (not saved in the project), unlike the per-finding
+  [AI Chat](#chat-about-a-finding) tab (see [Send a request to AI chat](#send-a-request-to-ai-chat)).
 
 Out of the box it is set up for a **local model served by [Ollama](https://ollama.com)** on your own
 machine (`http://localhost:11434/v1`, suggested model `qwen2.5-coder:7b`), so no API key is needed and **no
@@ -582,6 +586,25 @@ appears next to **Export report** in the AI Scope window.
   the AI can vary only the query, headers and body and cannot send your session to a different endpoint or
   virtual host even if the target's own response tries to steer it there. This actively attacks the target —
   use it only where you are authorized.
+- **Send a request to AI chat:** right-click any request in Burp (Proxy history, Repeater, Site map, ...) and
+  choose **Extensions → OWASP Top 10 Helper → Send request to AI chat** (see
+  [Send a request to AI chat](#send-a-request-to-ai-chat)).
+
+### Send a request to AI chat
+
+When you want to talk through a specific request you noticed — not one tied to a finding — right-click it in
+Burp and choose **Send request to AI chat**. It opens a standalone **AI Chat** window seeded with that request
+(and its response, if the row has one) as the conversation's context, so you can ask about it, request a probe
+for Repeater, and follow up.
+
+- It works like the per-finding [AI Chat](#chat-about-a-finding): the context is redacted by the same
+  [redactor](#privacy-and-safety), the **Send to AI** tick boxes drop parts you don't want to send (the
+  **Finding** box is off, since there is no finding), replies are shown as plain text, and a request the AI
+  writes can be sent to Repeater.
+- It is **read-only** — it never sends traffic to the target — and the conversation is **ad-hoc and
+  memory-only**: it is not saved in the Burp project, and sending another request replaces it. The window can
+  be resized, maximised or moved to another screen; closing it keeps the chat until the extension reloads.
+- If several rows are selected, the first request is used, since a chat is one conversation about one request.
 
 ### Chat about a finding
 
@@ -684,10 +707,10 @@ src/main/java/com/owasphelper/
 ├── ui/
 │   ├── DashboardTab.java             # Swing suite tab: findings list, message viewers, menu, export, Ask AI
 │   ├── ActivityLog.java              # the "Activity log" tab: timestamped record of scans and AI tasks
-│   ├── ChatPanel.java                # the "AI Chat" tab: per-finding conversation with the AI provider
+│   ├── ChatPanel.java                # the "AI Chat" conversation (per-finding tab, and ad-hoc request chat)
 │   ├── ScopePanel.java               # the AI Scope page: whole-scope recon report + chat
-│   ├── ScopeWindow.java              # the window the AI Scope page opens in, from the toolbar button
-│   ├── AiContextMenu.java            # right-click "Analyze request with AI" in Proxy, Repeater, Site map
+│   ├── PopOutWindow.java             # reusable pop-out window for the AI Scope page and the request chat
+│   ├── AiContextMenu.java            # right-click analyze / analyze & test / send-to-AI-chat in Proxy, Repeater, Site map
 │   └── AiSettingsDialog.java         # dialog for the AI provider, key and model
 └── util/
     ├── Html.java                     # HTML escaping + plain-text conversion

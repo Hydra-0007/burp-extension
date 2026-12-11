@@ -44,7 +44,7 @@ import java.util.function.Supplier;
 
 /**
  * The AI Scope page: a recon report over the whole in-scope captured traffic, plus a chat about the scope for
- * testing ideas. It opens in its own window (see {@link ScopeWindow}) from the "AI Scope" button on the OWASP
+ * testing ideas. It opens in its own window (see {@link PopOutWindow}) from the "AI Scope" button on the OWASP
  * Top 10 toolbar.
  *
  * <p>Beyond the report and chat it offers: a <b>Focus endpoint</b> drop-down that pulls one endpoint's
